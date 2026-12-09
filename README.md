@@ -49,8 +49,9 @@ this way.
 
 A cron-triggered workflow has nobody watching it, so a failing nightly run can go
 unnoticed. This workflow posts the failure to the drivers team's Google Chat, or,
-if no webhook is configured, opens (and then comments on) a single tracking issue
-labelled `nightly-edge-failure` in the calling repository.
+if no webhook is configured or Chat still refuses the message after retries,
+opens (and then comments on) a single tracking issue labelled
+`nightly-edge-failure` in the calling repository.
 
 Call it from the workflow that runs against `falkordb/falkordb:edge`:
 
@@ -69,7 +70,8 @@ report-scheduled-failure:
 | Name | Kind | Required | Description |
 | ---- | ---- | -------- | ----------- |
 | `issue-title` | input | no | Title of the tracking issue. Defaults to `CI is failing against falkordb/falkordb:edge`; keep it stable per repository. |
-| `DRIVERS_GOOGLE_CHAT_WEBHOOK_URL` | secret | no | Google Chat incoming webhook. When unset, the tracking-issue fallback is used. |
+| `message` | input | no | One line saying what failed, for a scheduled run that covers more than `edge` (released versions, lint, unit tests). Replaces the edge wording in the Chat message and the issue. Defaults to empty: the alert says the run against `edge` failed. |
+| `DRIVERS_GOOGLE_CHAT_WEBHOOK_URL` | secret | no | Google Chat incoming webhook. When unset, or when Chat refuses the message after retries, the tracking-issue fallback is used. |
 
 ### `release-notes`
 
