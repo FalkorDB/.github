@@ -3,7 +3,7 @@ import subprocess
 import unittest
 from unittest.mock import Mock, patch
 
-from review import MAX_PROMPT_BYTES, ask_copilot, build_prompt, review
+from review import MAX_PROMPT_BYTES, UncertainDiscordDelivery, ask_copilot, build_prompt, review
 
 
 class ReleaseReviewTest(unittest.TestCase):
@@ -38,8 +38,10 @@ class ReleaseReviewTest(unittest.TestCase):
     def test_feature_is_announced_on_discord_after_chat_without_mentions(self):
         env = {**self.env, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL": "https://discord.com/api/webhooks/1/secret"}
         send = Mock(return_value={})
-        review(self.event, env, send, ask=self.model("Import your graph."))
+        checkpoint = Mock()
+        review(self.event, env, send, ask=self.model("Import your graph."), before_discord=checkpoint)
         chat, discord = send.call_args_list
+        checkpoint.assert_called_once_with()
         self.assertEqual(chat.args[3], "Google Chat")
         self.assertEqual(discord.args[0], "https://discord.com/api/webhooks/1/secret?wait=true")
         self.assertEqual(discord.args[1], {"content": "Import your graph.\n\n" + self.event["release"]["html_url"],
@@ -57,7 +59,17 @@ class ReleaseReviewTest(unittest.TestCase):
         send = Mock(return_value={})
         with self.assertRaisesRegex(ValueError, "Discord webhook"):
             review(self.event, env, send, ask=self.model("Import your graph."))
-        send.assert_called_once()  # Chat only
+        send.assert_not_called()
+
+    def test_discord_delivery_error_is_uncertain_and_never_automatically_retried(self):
+        env = {**self.env, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL": "https://discord.com/api/webhooks/1/secret"}
+        send = Mock(side_effect=[{}, RuntimeError("connection lost")])
+        checkpoint = Mock()
+        with self.assertRaises(UncertainDiscordDelivery):
+            review(self.event, env, send, ask=self.model("Import your graph."),
+                   before_discord=checkpoint)
+        checkpoint.assert_called_once_with()
+        self.assertEqual([call.args[3] for call in send.call_args_list], ["Google Chat", "Discord"])
 
     def test_dry_run_never_reaches_chat(self):
         send = Mock()

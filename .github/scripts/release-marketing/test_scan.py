@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
+from review import UncertainDiscordDelivery
 from scan import MAX_REVIEWS_PER_RUN, save_state, scan
 
 NOW = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
@@ -39,7 +40,7 @@ class ScanTest(unittest.TestCase):
         self.assertEqual(failures, 0)
         self.assertEqual(new_state, {"since": NOW.isoformat(),
                                      "seen": {"1": "2026-12-10T11:50:00+00:00", "2": "2026-12-10T11:20:00+00:00"},
-                                     "retry": {}})
+                                     "retry": {}, "discord_attempted": {}})
 
     def test_failed_review_is_not_marked_handled_so_next_run_retries(self):
         request = Mock(return_value=graphql((1, "2026-12-10T11:50:00Z", False), (5, "2026-12-10T11:51:00Z", False)))
@@ -151,6 +152,45 @@ class ScanTest(unittest.TestCase):
         self.assertIn("::warning::FalkorDB/new-repo@v7", " ".join(str(c) for c in printed.call_args_list))
         self.assertNotIn(7, [c.args[0]["release"]["id"] for c in reviewer.call_args_list])
         self.assertEqual(state["retry"], {})
+
+    def test_uncertain_discord_delivery_is_not_retried_automatically(self):
+        env = {**ENV, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL": "https://discord.com/api/webhooks/1/secret"}
+        request = Mock(return_value=graphql((7, "2026-12-10T11:50:00Z", False)))
+        def fail_after_attempt(event, env, request, *, before_discord, **kwargs):
+            before_discord()
+            raise UncertainDiscordDelivery("verify channel manually")
+
+        reviewer = Mock(side_effect=fail_after_attempt)
+        checkpoints = []
+        with patch("builtins.print") as printed:
+            state, failures = scan(env, {}, NOW, request, reviewer, checkpoints.append)
+        self.assertEqual(checkpoints[0]["discord_attempted"], {"7": NOW.isoformat()})
+        self.assertEqual(failures, 1)
+        self.assertEqual(state["seen"], {"7": "2026-12-10T11:50:00+00:00"})
+        self.assertEqual(state["retry"], {})
+        self.assertIn("verify channel manually", " ".join(str(c) for c in printed.call_args_list))
+
+        reviewer.reset_mock()
+        state, failures = scan(env, state, NOW + timedelta(minutes=30), request, reviewer)
+        self.assertEqual(failures, 0)
+        reviewer.assert_not_called()
+
+    def test_interrupted_discord_attempt_is_flagged_for_manual_recovery(self):
+        request = Mock(return_value={"data": {"organization": {"repositories": {
+            "pageInfo": {"hasNextPage": False, "endCursor": None},
+            "nodes": [{"id": "R_1", "databaseId": 1, "nameWithOwner": "FalkorDB/new-repo",
+                       "isPrivate": False, "releases": release_page(
+                           [(7, "2026-12-10T11:50:00Z", False)])}]}}}})
+        state = {"since": (NOW - timedelta(minutes=30)).isoformat(), "seen": {}, "retry": {},
+                 "discord_attempted": {"7": NOW.isoformat()}}
+        reviewer = Mock()
+        with patch("builtins.print") as printed:
+            result, failures = scan(ENV, state, NOW, request, reviewer)
+        reviewer.assert_not_called()
+        self.assertEqual(failures, 1)
+        self.assertIn("7", result["seen"])
+        self.assertNotIn("7", result["discord_attempted"])
+        self.assertIn("verify the channel", " ".join(str(c) for c in printed.call_args_list))
 
     def test_save_state_replaces_file_with_complete_json(self):
         with TemporaryDirectory() as directory:

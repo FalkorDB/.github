@@ -4,7 +4,7 @@ import os
 import secrets
 import subprocess
 from collections.abc import Callable, Mapping
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 
 INSTRUCTIONS = """You draft social posts for FalkorDB's marketing team.
@@ -20,6 +20,10 @@ Reply with only a JSON object: {"post": "<draft, or empty string to skip>"}."""
 # Keeps the prompt (one command-line argument) well under Linux's 128 KiB limit.
 MAX_NOTES = 20_000
 MAX_PROMPT_BYTES = 100_000
+
+
+class UncertainDiscordDelivery(RuntimeError):
+    """Discord may have accepted the post, so this release must not be retried automatically."""
 
 
 def ask_copilot(prompt: str) -> str:
@@ -78,13 +82,25 @@ def send(url: str, payload: dict, headers: dict, service: str) -> dict:
 
 def review(event: dict, env: Mapping[str, str],
            request: Callable[[str, dict, dict, str], dict] = send, dry_run: bool = False,
-           ask: Callable[[str], str] = ask_copilot) -> None:
+           ask: Callable[[str], str] = ask_copilot,
+           before_discord: Callable[[], None] | None = None) -> None:
     """Review a published release and deliver only an actionable marketing draft."""
     release = event["release"]
     notes = (release["body"] or "").strip()
     if not notes:
         print("Skipping release: no notes.")
         return
+    discord_url = None
+    if env.get("DISCORD_ANNOUNCEMENTS_WEBHOOK_URL"):
+        discord = urlsplit(env["DISCORD_ANNOUNCEMENTS_WEBHOOK_URL"])
+        webhook_parts = discord.path.removeprefix("/api/webhooks/").split("/")
+        if (discord.scheme != "https" or discord.hostname not in ("discord.com", "discordapp.com")
+                or discord.username or discord.password or not discord.path.startswith("/api/webhooks/")
+                or len(webhook_parts) != 2 or not all(webhook_parts)):
+            raise ValueError("Expected a valid Discord webhook URL")
+        query = dict(parse_qsl(discord.query))
+        query["wait"] = "true"
+        discord_url = discord._replace(query=urlencode(query)).geturl()
     repo = event["repository"]
     source = {"project": repo["full_name"], "tag": release["tag_name"],
               "prerelease": release["prerelease"], "notes": notes}
@@ -117,14 +133,19 @@ def review(event: dict, env: Mapping[str, str],
             {}, "Google Chat")
     print("Sent draft to marketing for review.")
 
-    # Public announcement, sent last so a failure here repeats only the internal Chat
-    # draft on retry, never the public post. Optional: unset means Chat only.
-    if env.get("DISCORD_ANNOUNCEMENTS_WEBHOOK_URL"):
-        discord = urlsplit(env["DISCORD_ANNOUNCEMENTS_WEBHOOK_URL"])
-        if discord.hostname not in ("discord.com", "discordapp.com") or not discord.path.startswith("/api/webhooks/"):
-            raise ValueError("Expected a Discord webhook")
-        # wait=true makes Discord confirm the message and return it as JSON.
-        request(discord._replace(query="wait=true").geturl(),
-                {"content": f"{post}\n\n{url}", "allowed_mentions": {"parse": []}},
-                {}, "Discord")
+    # Public announcement is last. Its pre-send marker prevents an uncertain delivery
+    # from causing an automatic duplicate; ambiguous outcomes require manual recovery.
+    if discord_url:
+        # Persist an attempt before sending. If the response is lost, never automatically
+        # repeat a public post; an operator must check Discord and recover manually.
+        if before_discord:
+            before_discord()
+        try:
+            request(discord_url,
+                    {"content": f"{post}\n\n{url}", "allowed_mentions": {"parse": []}},
+                    {}, "Discord")
+        except Exception:
+            raise UncertainDiscordDelivery(
+                "Discord delivery is uncertain; verify the channel before manual recovery"
+            ) from None
         print("Posted announcement to Discord.")
