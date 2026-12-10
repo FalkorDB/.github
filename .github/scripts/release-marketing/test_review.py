@@ -12,45 +12,45 @@ class ReleaseReviewTest(unittest.TestCase):
             "release": {"id": 2, "tag_name": "v1", "prerelease": False,
                         "body": "Add graph import", "html_url": "https://github.com/FalkorDB/example/releases/tag/v1"},
         }
-        self.env = {"AZURE_OPENAI_ENDPOINT": "https://example.openai.azure.com",
-                    "AZURE_OPENAI_API_KEY": "model-only",
-                    "MARKETING_GOOGLE_CHAT_WEBHOOK_URL": "https://chat.googleapis.com/v1/spaces/example/messages?key=test&token=test"}
+        self.env = {"MARKETING_GOOGLE_CHAT_WEBHOOK_URL": "https://chat.googleapis.com/v1/spaces/example/messages?key=test&token=test"}
 
     def model(self, post):
-        return {"status": "completed", "output": [{"type": "message", "content": [
-            {"type": "output_text", "text": json.dumps({"post": post})}]}]}
+        return Mock(return_value=json.dumps({"post": post}) + "\n")
 
     def test_feature_posts_only_draft_and_release_link_to_chat(self):
-        send = Mock(side_effect=[self.model("Import your graph."), {}])
-        review(self.event, self.env, send)
-        model, chat = send.call_args_list
-        self.assertEqual(json.loads(model.args[1]["input"])["notes"], "Add graph import")
-        self.assertNotIn("chat.googleapis.com", str(model))
+        send, ask = Mock(return_value={}), self.model("Import your graph.")
+        review(self.event, self.env, send, ask=ask)
+        prompt = ask.call_args.args[0]
+        self.assertEqual(json.loads(prompt.split("Release (JSON):\n")[1])["notes"], "Add graph import")
+        self.assertNotIn("chat.googleapis.com", prompt)
+        (chat,) = send.call_args_list
         self.assertEqual(chat.args[1]["text"], "Social post draft for marketing review\n\n"
                          "Import your graph.\n\nRelease: " + self.event["release"]["html_url"])
         self.assertIn("&requestId=", chat.args[0])
         self.assertEqual(chat.args[2], {})
 
     def test_maintenance_skips_chat(self):
-        send = Mock(return_value=self.model(""))
-        review(self.event, self.env, send)
-        send.assert_called_once()
+        send = Mock()
+        review(self.event, self.env, send, ask=self.model(""))
+        send.assert_not_called()
 
     def test_dry_run_never_reaches_chat(self):
-        send = Mock(return_value=self.model("Import your graph."))
-        review(self.event, {**self.env, "MARKETING_GOOGLE_CHAT_WEBHOOK_URL": ""}, send, dry_run=True)
-        send.assert_called_once()
+        send = Mock()
+        review(self.event, {**self.env, "MARKETING_GOOGLE_CHAT_WEBHOOK_URL": ""}, send, dry_run=True,
+               ask=self.model("Import your graph."))
+        send.assert_not_called()
 
     def test_empty_notes_skip_both_services(self):
         self.event["release"]["body"] = None
-        send = Mock()
-        review(self.event, self.env, send)
+        send, ask = Mock(), Mock()
+        review(self.event, self.env, send, ask=ask)
         send.assert_not_called()
+        ask.assert_not_called()
 
-    def test_incomplete_or_unsafe_draft_never_reaches_chat(self):
-        for result in [dict(self.model("partial"), status="incomplete"), self.model("<users/all>")]:
-            with self.subTest(result=result):
-                send = Mock(return_value=result)
+    def test_unparseable_or_unsafe_draft_never_reaches_chat(self):
+        for ask in [Mock(return_value="I can't help with that."), self.model("<users/all>")]:
+            with self.subTest(output=ask.return_value):
+                send = Mock()
                 with self.assertRaises(ValueError):
-                    review(self.event, self.env, send)
-                send.assert_called_once()
+                    review(self.event, self.env, send, ask=ask)
+                send.assert_not_called()

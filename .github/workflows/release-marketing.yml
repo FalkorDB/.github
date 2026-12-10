@@ -2,7 +2,7 @@
 #
 # Every 30 minutes, lists the releases of every active, non-fork repository in
 # the organization (so new repositories are covered with no setup) and reviews
-# each release published since the previous run with Azure OpenAI. When the
+# each release published since the previous run with GitHub Copilot. When the
 # notes describe a noteworthy user-facing feature, a social-post draft and the
 # release link go to marketing's Google Chat space. Nothing is posted publicly.
 #
@@ -37,6 +37,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+      copilot-requests: write  # Copilot CLI, billed to the organization
     env:
       STATE_FILE: ${{ github.workspace }}/.release-marketing-state.json
     steps:
@@ -64,6 +65,9 @@ jobs:
           key: release-marketing-state-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: release-marketing-state-
 
+      - name: Install Copilot CLI
+        run: npm install --global --ignore-scripts @github/copilot@1.0.124
+
       - name: Review new releases and notify marketing if warranted
         working-directory: .github/scripts/release-marketing
         env:
@@ -71,9 +75,8 @@ jobs:
           GITHUB_TOKEN: ${{ steps.app.outputs.token || github.token }}
           SINCE: ${{ inputs.since }}
           DRY_RUN: ${{ inputs.dry_run || false }}
-          AZURE_OPENAI_API_KEY: ${{ secrets.AZURE_OPENAI_API_KEY }}
-          AZURE_OPENAI_ENDPOINT: ${{ vars.AZURE_OPENAI_ENDPOINT }}
-          AZURE_OPENAI_DEPLOYMENT: ${{ vars.AZURE_OPENAI_DEPLOYMENT }}
+          COPILOT_GITHUB_TOKEN: ${{ github.token }}
+          COPILOT_MODEL: ${{ vars.RELEASE_MARKETING_COPILOT_MODEL }}
           MARKETING_GOOGLE_CHAT_WEBHOOK_URL: ${{ secrets.MARKETING_GOOGLE_CHAT_WEBHOOK_URL }}
         run: python3 scan.py
 

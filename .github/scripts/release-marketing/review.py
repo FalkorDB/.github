@@ -1,5 +1,7 @@
 import http.client
 import json
+import os
+import subprocess
 from collections.abc import Callable, Mapping
 from urllib.parse import urlencode, urlsplit
 from uuid import NAMESPACE_URL, uuid5
@@ -13,7 +15,23 @@ internal changes, vague claims and empty changelogs. Version size alone is not
 evidence. If mixed, highlight only the noteworthy feature and its user benefit.
 Return an empty post to skip. Otherwise write one plain-text social post of at
 most 450 characters. Name the project and preserve prerelease status. No links,
-mentions, invented metrics, or claims not supported by the notes."""
+mentions, invented metrics, or claims not supported by the notes.
+Reply with only a JSON object: {"post": "<draft, or empty string to skip>"}."""
+# Keeps the prompt (one command-line argument) well under Linux's 128 KiB limit.
+MAX_NOTES = 20_000
+
+
+def ask_copilot(prompt: str) -> str:
+    """Run Copilot CLI with no tools, MCP servers or secrets beyond its own token."""
+    command = ["copilot", "-p", prompt, "-s", "--available-tools=", "--no-custom-instructions",
+               "--disable-builtin-mcps", "--no-ask-user", "--no-auto-update"]
+    if os.environ.get("COPILOT_MODEL"):
+        command += ["--model", os.environ["COPILOT_MODEL"]]
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "COPILOT_GITHUB_TOKEN") if k in os.environ}
+    result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=300)
+    if result.returncode:
+        raise RuntimeError(f"Copilot CLI exited with status {result.returncode}")
+    return result.stdout
 
 
 def send(url: str, payload: dict, headers: dict, service: str) -> dict:
@@ -35,7 +53,8 @@ def send(url: str, payload: dict, headers: dict, service: str) -> dict:
 
 
 def review(event: dict, env: Mapping[str, str],
-           request: Callable[[str, dict, dict, str], dict] = send, dry_run: bool = False) -> None:
+           request: Callable[[str, dict, dict, str], dict] = send, dry_run: bool = False,
+           ask: Callable[[str], str] = ask_copilot) -> None:
     """Review a published release and deliver only an actionable marketing draft."""
     release = event["release"]
     notes = (release["body"] or "").strip()
@@ -44,20 +63,12 @@ def review(event: dict, env: Mapping[str, str],
         return
     repo = event["repository"]
     source = {"project": repo["full_name"], "tag": release["tag_name"],
-              "prerelease": release["prerelease"], "notes": notes}
-    schema = {"type": "object", "properties": {"post": {"type": "string"}},
-              "required": ["post"], "additionalProperties": False}
-    result = request(env["AZURE_OPENAI_ENDPOINT"].rstrip("/") + "/openai/v1/responses", {
-        "model": env.get("AZURE_OPENAI_DEPLOYMENT") or "gpt-6-luna",
-        "instructions": INSTRUCTIONS, "input": json.dumps(source), "store": False,
-        "text": {"format": {"type": "json_schema", "name": "review", "strict": True,
-                            "schema": schema}},
-    }, {"api-key": env["AZURE_OPENAI_API_KEY"]}, "Azure OpenAI")
-    texts = [part["text"] for item in result["output"] if item["type"] == "message"
-             for part in item["content"] if part["type"] == "output_text"]
-    if result["status"] != "completed" or len(texts) != 1:
-        raise ValueError("Incomplete release review; no draft sent")
-    post = json.loads(texts[0])["post"].strip()
+              "prerelease": release["prerelease"], "notes": notes[:MAX_NOTES]}
+    output = ask(INSTRUCTIONS + "\n\nRelease (JSON):\n" + json.dumps(source))
+    try:
+        post = json.loads(output[output.index("{"):output.rindex("}") + 1])["post"].strip()
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise ValueError("Unparseable release review; no draft sent") from None
     if not post:
         print("Skipping release: no noteworthy feature.")
         return

@@ -143,9 +143,12 @@ Setup, once, on the organization or this repository:
 
 1. Create an incoming webhook in the marketing Google Chat space and save its full
    URL as the Actions secret `MARKETING_GOOGLE_CHAT_WEBHOOK_URL`.
-2. Make the `AZURE_OPENAI_API_KEY` secret and the `AZURE_OPENAI_ENDPOINT` (and
-   optional `AZURE_OPENAI_DEPLOYMENT`) variables used by `release-notes` available
-   to this repository. Release notes are sent to that Azure deployment.
+2. The review runs on GitHub Copilot (Copilot CLI, authenticated with the job's
+   own token and billed to the organization), so no AI key is needed. In the
+   organization's Copilot policies, keep **Allow use of Copilot CLI billed to the
+   organization** enabled. Optionally set the variable
+   `RELEASE_MARKETING_COPILOT_MODEL` to pin a model; otherwise Copilot's default
+   is used.
 3. Optional, to include private repositories: install a GitHub App on the
    organization with read-only **Contents** access to all repositories, and set its
    client ID as the variable `RELEASE_MARKETING_APP_CLIENT_ID` and its private key
