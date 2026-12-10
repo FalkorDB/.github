@@ -1,0 +1,91 @@
+import json
+import subprocess
+import unittest
+from unittest.mock import Mock, patch
+
+from review import MAX_PROMPT_BYTES, ask_copilot, build_prompt, review
+
+
+class ReleaseReviewTest(unittest.TestCase):
+    def setUp(self):
+        self.event = {
+            "repository": {"id": 1, "full_name": "FalkorDB/example"},
+            "release": {"id": 2, "tag_name": "v1", "prerelease": False,
+                        "body": "Add graph import", "html_url": "https://github.com/FalkorDB/example/releases/tag/v1"},
+        }
+        self.env = {"MARKETING_GOOGLE_CHAT_WEBHOOK_URL": "https://chat.googleapis.com/v1/spaces/example/messages?key=test&token=test"}
+
+    def model(self, post):
+        return Mock(return_value=json.dumps({"post": post}) + "\n")
+
+    def test_feature_posts_only_draft_and_release_link_to_chat(self):
+        send, ask = Mock(return_value={}), self.model("Import your graph.")
+        review(self.event, self.env, send, ask=ask)
+        prompt = ask.call_args.args[0]
+        self.assertEqual(json.loads(prompt.split("Release (JSON):\n")[1])["notes"], "Add graph import")
+        self.assertNotIn("chat.googleapis.com", prompt)
+        (chat,) = send.call_args_list
+        self.assertEqual(chat.args[1]["text"], "Social post draft for marketing review\n\n"
+                         "Import your graph.\n\nRelease: " + self.event["release"]["html_url"])
+        self.assertIn("&requestId=", chat.args[0])
+        self.assertEqual(chat.args[2], {})
+
+    def test_maintenance_skips_chat(self):
+        send = Mock()
+        review(self.event, self.env, send, ask=self.model(""))
+        send.assert_not_called()
+
+    def test_dry_run_never_reaches_chat(self):
+        send = Mock()
+        review(self.event, {**self.env, "MARKETING_GOOGLE_CHAT_WEBHOOK_URL": ""}, send, dry_run=True,
+               ask=self.model("Import your graph."))
+        send.assert_not_called()
+
+    def test_dry_run_draft_cannot_issue_workflow_commands(self):
+        with patch("builtins.print") as printed:
+            review(self.event, self.env, Mock(), dry_run=True, ask=self.model("::error::injected"))
+        lines = "\n".join(c.args[0] for c in printed.call_args_list).splitlines()
+        token = lines[0].removeprefix("::stop-commands::")
+        self.assertEqual(len(token), 32)
+        self.assertEqual(lines[-1], f"::{token}::")
+        self.assertIn("  ::error::injected", lines[1:-1])
+
+    def test_empty_notes_skip_both_services(self):
+        self.event["release"]["body"] = None
+        send, ask = Mock(), Mock()
+        review(self.event, self.env, send, ask=ask)
+        send.assert_not_called()
+        ask.assert_not_called()
+
+    def test_unparseable_or_unsafe_draft_never_reaches_chat(self):
+        for ask in [Mock(return_value="I can't help with that."), self.model("<users/all>")]:
+            with self.subTest(output=ask.return_value):
+                send = Mock()
+                with self.assertRaises(ValueError):
+                    review(self.event, self.env, send, ask=ask)
+                send.assert_not_called()
+
+    def test_prompt_is_bounded_after_json_escaping(self):
+        source = {"project": "FalkorDB/example", "tag": "v1", "prerelease": False,
+                  "notes": "\U0001f600" * 20_000}
+        prompt = build_prompt(source)
+        self.assertLessEqual(len(prompt.encode("utf-8")), MAX_PROMPT_BYTES)
+        payload = json.loads(prompt.split("Release (JSON):\n")[1])
+        self.assertTrue(payload["notes_truncated"])
+
+    @patch("review.subprocess.run", side_effect=subprocess.TimeoutExpired(
+        ["copilot", "-p", "private release notes"], 300))
+    def test_timeout_error_does_not_expose_prompt(self, run):
+        with self.assertRaisesRegex(RuntimeError, "timed out") as error:
+            ask_copilot("private release notes")
+        self.assertNotIn("private release notes", str(error.exception))
+        run.assert_called_once()
+
+    @patch.dict("os.environ", {"PATH": "/bin", "HOME": "/tmp", "GITHUB_TOKEN": "actions-token",
+                               "COPILOT_GITHUB_TOKEN": "wrong-token"}, clear=True)
+    @patch("review.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "{}", ""))
+    def test_cli_uses_actions_github_token_not_pat_token(self, run):
+        ask_copilot("prompt")
+        child_env = run.call_args.kwargs["env"]
+        self.assertEqual(child_env["GITHUB_TOKEN"], "actions-token")
+        self.assertNotIn("COPILOT_GITHUB_TOKEN", child_env)

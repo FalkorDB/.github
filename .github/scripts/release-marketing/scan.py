@@ -1,0 +1,185 @@
+"""Find releases published in the organization's public repositories and review each one once.
+
+Private repositories are never reviewed: this repository is public, so its Actions logs
+are too, and nothing about a private repository may appear in them.
+"""
+import json
+import os
+from collections.abc import Callable, Mapping
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from review import review, send
+
+# Re-scan this far behind the previous run so releases indexed late are not missed;
+# IDs already handled in that window are remembered and skipped.
+OVERLAP = timedelta(hours=1)
+# With no saved state (first run, or the cache expired), don't announce a backlog.
+INITIAL_LOOKBACK = timedelta(hours=1)
+# A release whose review failed is retried on every run for this long, even after it
+# leaves the time window, and then given up with a warning.
+RETRY_FOR = timedelta(hours=24)
+# Four Copilot calls at the five-minute per-call timeout fit comfortably within
+# the 30-minute job limit. Remaining releases stay eligible for the next run.
+MAX_REVIEWS_PER_RUN = 4
+
+# Releases can only be ordered by creation (commit) time, not publication time, so a
+# release published today can sit behind many newer ones: read every page of them.
+RELEASES = """releases(first: 100, after: $releasesAfter) {
+          pageInfo { hasNextPage endCursor }
+          nodes { databaseId tagName isPrerelease isDraft publishedAt description url }
+        }"""
+QUERY = """query($org: String!, $after: String, $releasesAfter: String) {
+  organization(login: $org) {
+    repositories(first: 25, after: $after, isFork: false, isArchived: false, privacy: PUBLIC) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        id databaseId nameWithOwner isPrivate
+        %s
+      }
+    }
+  }
+}""" % RELEASES
+MORE_RELEASES = """query($id: ID!, $releasesAfter: String) {
+  node(id: $id) {
+    ... on Repository {
+      %s
+    }
+  }
+}""" % RELEASES
+
+
+def parse_time(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError("Timestamp must include a timezone, such as 2026-12-01T00:00:00Z")
+    return parsed
+
+
+def graphql(query: str, variables: dict, field: str, token: str, request: Callable) -> dict:
+    """Run a GitHub GraphQL query and return data[field], failing on any error."""
+    result = request("https://api.github.com/graphql", {"query": query, "variables": variables},
+                     {"Authorization": f"Bearer {token}", "User-Agent": "FalkorDB-release-marketing"},
+                     "GitHub GraphQL")
+    if result.get("errors") or not (result.get("data") or {}).get(field):
+        raise RuntimeError("GitHub GraphQL query failed")
+    return result["data"][field]
+
+
+def published_releases(org: str, token: str, request: Callable) -> list[dict]:
+    """Return every non-draft release of the org's public, active, non-fork repositories as review events."""
+    events, after = [], None
+    while True:
+        repos = graphql(QUERY, {"org": org, "after": after}, "organization", token, request)["repositories"]
+        for repo in repos["nodes"]:
+            if repo["isPrivate"]:  # the query asks for public ones; never log or review another
+                continue
+            releases = repo["releases"]
+            while True:
+                for rel in releases["nodes"]:
+                    if rel["isDraft"] or not rel["publishedAt"]:
+                        continue
+                    events.append({
+                        "published_at": parse_time(rel["publishedAt"]),
+                        "repository": {"id": repo["databaseId"], "full_name": repo["nameWithOwner"]},
+                        "release": {"id": rel["databaseId"], "tag_name": rel["tagName"],
+                                    "prerelease": rel["isPrerelease"], "body": rel["description"],
+                                    "html_url": rel["url"]},
+                    })
+                if not releases["pageInfo"]["hasNextPage"]:
+                    break
+                releases = graphql(MORE_RELEASES, {"id": repo["id"], "releasesAfter": releases["pageInfo"]["endCursor"]},
+                                   "node", token, request)["releases"]
+        if not repos["pageInfo"]["hasNextPage"]:
+            return events
+        after = repos["pageInfo"]["endCursor"]
+
+
+def scan(env: Mapping[str, str], state: dict, now: datetime,
+         request: Callable = send, reviewer: Callable = review,
+         checkpoint: Callable[[dict], None] | None = None) -> tuple[dict, int]:
+    """Review a bounded batch and checkpoint completion state after each release."""
+    # `since` is where this run's search starts. `stored_since` is the watermark kept while a
+    # backlog remains; the next run searches from it minus OVERLAP, i.e. from `since` again.
+    if env.get("SINCE"):
+        since = parse_time(env["SINCE"])
+    elif state.get("since"):
+        since = parse_time(state["since"]) - OVERLAP
+    else:
+        since = now - INITIAL_LOOKBACK
+    stored_since = since + OVERLAP
+    seen = {int(k): parse_time(v) for k, v in state.get("seen", {}).items()}
+    # Release ID -> when its review first failed; retried until RETRY_FOR has passed.
+    retry = {int(k): parse_time(v) for k, v in state.get("retry", {}).items()}
+    dry_run = env.get("DRY_RUN") == "true"
+
+    events = [e for e in published_releases(env["ORG"], env["GITHUB_TOKEN"], request)
+              if (e["published_at"] > since or e["release"]["id"] in retry)
+              and e["release"]["id"] not in seen]
+    print(f"{len(events)} new or retried release(s) since {since.isoformat()}.")
+
+    # Give up on releases that have failed for RETRY_FOR here, not only when they win a
+    # review slot, so a full batch can't silently restart their retry clock.
+    for event in events:
+        rid = event["release"]["id"]
+        if rid in retry and now - retry[rid] >= RETRY_FOR:
+            name = f"{event['repository']['full_name']}@{event['release']['tag_name']}"
+            print(f"::warning::{name}: still failing after {RETRY_FOR // timedelta(hours=1)} hours; "
+                  "giving up, review it by hand")
+            del retry[rid]
+            seen[rid] = event["published_at"]
+    events = [e for e in events if e["release"]["id"] not in seen]
+
+    # New releases first, then retries, so failing releases can't take every slot.
+    failures = 0
+    batch = sorted(events, key=lambda e: (e["release"]["id"] in retry, e["published_at"]))
+    for event in batch[:MAX_REVIEWS_PER_RUN]:
+        rid = event["release"]["id"]
+        name = f"{event['repository']['full_name']}@{event['release']['tag_name']}"
+        print(f"::group::{name}")
+        try:
+            reviewer(event, env, request, dry_run=dry_run)
+            seen[rid] = event["published_at"]
+            retry.pop(rid, None)
+        except Exception as error:  # keep going; the release is retried on later runs
+            failures += 1
+            print(f"::error::{name}: {error}")
+            retry.setdefault(rid, now)
+        print("::endgroup::")
+        if checkpoint:
+            checkpoint({"since": stored_since.isoformat(),
+                        "seen": {str(k): v.isoformat() for k, v in seen.items()},
+                        "retry": {str(k): v.isoformat() for k, v in retry.items()}})
+
+    cutoff = now - OVERLAP
+    backlog = any(event["release"]["id"] not in seen for event in events)
+    new_since = stored_since if backlog else now
+    if not backlog:
+        seen = {k: v for k, v in seen.items() if v >= cutoff}
+    result = {"since": new_since.isoformat(),
+            "seen": {str(k): v.isoformat() for k, v in seen.items()},
+            # Also drops entries for releases that were deleted while waiting for a retry.
+            "retry": {str(k): v.isoformat() for k, v in retry.items() if now - v < RETRY_FOR}}
+    if checkpoint:
+        checkpoint(result)
+    return result, failures
+
+
+def save_state(path: Path, state: dict) -> None:
+    """Atomically replace state so an interrupted write leaves the prior file intact."""
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    with temporary.open("w") as output:
+        json.dump(state, output)
+        output.flush()
+        os.fsync(output.fileno())
+    os.replace(temporary, path)
+
+
+if __name__ == "__main__":
+    path = Path(os.environ["STATE_FILE"])
+    state = json.loads(path.read_text()) if path.exists() else {}
+    new_state, failed = scan(os.environ, state, datetime.now(timezone.utc),
+                             checkpoint=lambda saved: save_state(path, saved))
+    save_state(path, new_state)
+    if failed:
+        raise SystemExit(f"{failed} release review(s) failed")

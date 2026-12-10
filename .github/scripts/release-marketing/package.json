@@ -1,0 +1,9 @@
+{
+  "name": "falkordb-release-marketing-copilot",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Pinned Copilot CLI dependency for the release marketing workflow",
+  "dependencies": {
+    "@github/copilot": "1.0.124"
+  }
+}
