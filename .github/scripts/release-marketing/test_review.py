@@ -27,7 +27,7 @@ class ReleaseReviewTest(unittest.TestCase):
         (chat,) = send.call_args_list
         self.assertEqual(chat.args[1]["text"], "Social post draft for marketing review\n\n"
                          "Import your graph.\n\nRelease: " + self.event["release"]["html_url"])
-        self.assertIn("&requestId=", chat.args[0])
+        self.assertEqual(chat.args[0], self.env["MARKETING_GOOGLE_CHAT_WEBHOOK_URL"])
         self.assertEqual(chat.args[2], {})
 
     def test_maintenance_skips_chat(self):

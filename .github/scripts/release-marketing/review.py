@@ -4,8 +4,7 @@ import os
 import secrets
 import subprocess
 from collections.abc import Callable, Mapping
-from urllib.parse import urlencode, urlsplit
-from uuid import NAMESPACE_URL, uuid5
+from urllib.parse import urlsplit
 
 
 INSTRUCTIONS = """You draft social posts for FalkorDB's marketing team.
@@ -112,9 +111,8 @@ def review(event: dict, env: Mapping[str, str],
     hook = urlsplit(env["MARKETING_GOOGLE_CHAT_WEBHOOK_URL"])
     if hook.hostname != "chat.googleapis.com" or not hook.query:
         raise ValueError("Expected a Google Chat incoming webhook")
-    # A stable requestId lets Chat return the original message on workflow retries.
-    query = urlencode({"requestId": str(uuid5(NAMESPACE_URL, f"{repo['id']}:{release['id']}"))})
-    request(hook._replace(query=f"{hook.query}&{query}").geturl(),
+    # Send to the webhook URL unchanged: Chat rejects requestId on webhooks (HTTP 400).
+    request(hook.geturl(),
             {"text": f"Social post draft for marketing review\n\n{post}\n\nRelease: {url}"},
             {}, "Google Chat")
     print("Sent draft to marketing for review.")
