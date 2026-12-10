@@ -16,50 +16,74 @@ from review import review, send
 OVERLAP = timedelta(hours=1)
 # With no saved state (first run, or the cache expired), don't announce a backlog.
 INITIAL_LOOKBACK = timedelta(hours=1)
+# A release whose review failed is retried on every run for this long, even after it
+# leaves the time window, and then given up with a warning.
+RETRY_FOR = timedelta(hours=24)
 
-QUERY = """query($org: String!, $after: String) {
+# Releases can only be ordered by creation (commit) time, not publication time, so a
+# release published today can sit behind many newer ones: read every page of them.
+RELEASES = """releases(first: 100, after: $releasesAfter) {
+          pageInfo { hasNextPage endCursor }
+          nodes { databaseId tagName isPrerelease isDraft publishedAt description url }
+        }"""
+QUERY = """query($org: String!, $after: String, $releasesAfter: String) {
   organization(login: $org) {
-    repositories(first: 50, after: $after, isFork: false, isArchived: false, privacy: PUBLIC) {
+    repositories(first: 25, after: $after, isFork: false, isArchived: false, privacy: PUBLIC) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        databaseId nameWithOwner isPrivate
-        releases(first: 10, orderBy: {field: CREATED_AT, direction: DESC}) {
-          nodes { databaseId tagName isPrerelease isDraft publishedAt description url }
-        }
+        id databaseId nameWithOwner isPrivate
+        %s
       }
     }
   }
-}"""
+}""" % RELEASES
+MORE_RELEASES = """query($id: ID!, $releasesAfter: String) {
+  node(id: $id) {
+    ... on Repository {
+      %s
+    }
+  }
+}""" % RELEASES
 
 
 def parse_time(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
+def graphql(query: str, variables: dict, field: str, token: str, request: Callable) -> dict:
+    """Run a GitHub GraphQL query and return data[field], failing on any error."""
+    result = request("https://api.github.com/graphql", {"query": query, "variables": variables},
+                     {"Authorization": f"Bearer {token}", "User-Agent": "FalkorDB-release-marketing"},
+                     "GitHub GraphQL")
+    if result.get("errors") or not (result.get("data") or {}).get(field):
+        raise RuntimeError("GitHub GraphQL query failed")
+    return result["data"][field]
+
+
 def published_releases(org: str, token: str, request: Callable) -> list[dict]:
     """Return every non-draft release of the org's public, active, non-fork repositories as review events."""
     events, after = [], None
     while True:
-        result = request("https://api.github.com/graphql",
-                         {"query": QUERY, "variables": {"org": org, "after": after}},
-                         {"Authorization": f"Bearer {token}", "User-Agent": "FalkorDB-release-marketing"},
-                         "GitHub GraphQL")
-        if result.get("errors") or not (result.get("data") or {}).get("organization"):
-            raise RuntimeError("GitHub GraphQL query failed")
-        repos = result["data"]["organization"]["repositories"]
+        repos = graphql(QUERY, {"org": org, "after": after}, "organization", token, request)["repositories"]
         for repo in repos["nodes"]:
             if repo["isPrivate"]:  # the query asks for public ones; never log or review another
                 continue
-            for rel in repo["releases"]["nodes"]:
-                if rel["isDraft"] or not rel["publishedAt"]:
-                    continue
-                events.append({
-                    "published_at": parse_time(rel["publishedAt"]),
-                    "repository": {"id": repo["databaseId"], "full_name": repo["nameWithOwner"]},
-                    "release": {"id": rel["databaseId"], "tag_name": rel["tagName"],
-                                "prerelease": rel["isPrerelease"], "body": rel["description"],
-                                "html_url": rel["url"]},
-                })
+            releases = repo["releases"]
+            while True:
+                for rel in releases["nodes"]:
+                    if rel["isDraft"] or not rel["publishedAt"]:
+                        continue
+                    events.append({
+                        "published_at": parse_time(rel["publishedAt"]),
+                        "repository": {"id": repo["databaseId"], "full_name": repo["nameWithOwner"]},
+                        "release": {"id": rel["databaseId"], "tag_name": rel["tagName"],
+                                    "prerelease": rel["isPrerelease"], "body": rel["description"],
+                                    "html_url": rel["url"]},
+                    })
+                if not releases["pageInfo"]["hasNextPage"]:
+                    break
+                releases = graphql(MORE_RELEASES, {"id": repo["id"], "releasesAfter": releases["pageInfo"]["endCursor"]},
+                                   "node", token, request)["releases"]
         if not repos["pageInfo"]["hasNextPage"]:
             return events
         after = repos["pageInfo"]["endCursor"]
@@ -71,26 +95,38 @@ def scan(env: Mapping[str, str], state: dict, now: datetime,
     since = parse_time(env["SINCE"]) if env.get("SINCE") else (
         parse_time(state["since"]) - OVERLAP if state.get("since") else now - INITIAL_LOOKBACK)
     seen = {int(k): parse_time(v) for k, v in state.get("seen", {}).items()}
+    # Release ID -> when its review first failed; retried until RETRY_FOR has passed.
+    retry = {int(k): parse_time(v) for k, v in state.get("retry", {}).items()}
     dry_run = env.get("DRY_RUN") == "true"
 
     events = [e for e in published_releases(env["ORG"], env["GITHUB_TOKEN"], request)
-              if e["published_at"] > since and e["release"]["id"] not in seen]
-    print(f"{len(events)} new release(s) since {since.isoformat()}.")
+              if (e["published_at"] > since or e["release"]["id"] in retry)
+              and e["release"]["id"] not in seen]
+    print(f"{len(events)} new or retried release(s) since {since.isoformat()}.")
     failures = 0
     for event in sorted(events, key=lambda e: e["published_at"]):
+        rid = event["release"]["id"]
         name = f"{event['repository']['full_name']}@{event['release']['tag_name']}"
         print(f"::group::{name}")
         try:
             reviewer(event, env, request, dry_run=dry_run)
-            seen[event["release"]["id"]] = event["published_at"]
-        except Exception as error:  # keep going; unseen releases are retried within OVERLAP
+            seen[rid] = event["published_at"]
+            retry.pop(rid, None)
+        except Exception as error:  # keep going; the release is retried on later runs
             failures += 1
             print(f"::error::{name}: {error}")
+            retry.setdefault(rid, now)
+            if now - retry[rid] >= RETRY_FOR:
+                print(f"::warning::{name}: still failing after {RETRY_FOR // timedelta(hours=1)} hours; "
+                      "giving up, review it by hand")
+                del retry[rid]
         print("::endgroup::")
 
     cutoff = now - OVERLAP
     return {"since": now.isoformat(),
-            "seen": {str(k): v.isoformat() for k, v in seen.items() if v >= cutoff}}, failures
+            "seen": {str(k): v.isoformat() for k, v in seen.items() if v >= cutoff},
+            # Also drops entries for releases that were deleted while waiting for a retry.
+            "retry": {str(k): v.isoformat() for k, v in retry.items() if now - v < RETRY_FOR}}, failures
 
 
 if __name__ == "__main__":

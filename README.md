@@ -155,7 +155,8 @@ Run it by hand with **dry-run** (the default) to print drafts without sending
 them; set **since** to review an earlier period. The releases already handled are
 kept in this repository's Actions cache, so each is reviewed once; if that state is
 lost, only the last hour is reviewed again rather than the whole backlog. A failed
-review fails the run and is retried on the next one, for up to an hour.
+review fails the run and is retried on every run for up to 24 hours; after that the
+run logs a warning naming the release so it can be reviewed by hand.
 
 GitHub disables scheduled workflows in a public repository after 60 days without
 activity; re-enable it from the Actions tab if that happens.

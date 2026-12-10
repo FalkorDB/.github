@@ -1,5 +1,5 @@
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
 
 from scan import scan
@@ -8,14 +8,18 @@ NOW = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
 ENV = {"ORG": "FalkorDB", "GITHUB_TOKEN": "t"}
 
 
-def graphql(*releases, private=False):
+def release_page(releases, next_cursor=None):
+    return {"pageInfo": {"hasNextPage": next_cursor is not None, "endCursor": next_cursor},
+            "nodes": [{"databaseId": rid, "tagName": f"v{rid}", "isPrerelease": False, "isDraft": draft,
+                       "publishedAt": at, "description": "notes", "url": f"https://x/{rid}"}
+                      for rid, at, draft in releases]}
+
+
+def graphql(*releases, private=False, next_cursor=None):
     return {"data": {"organization": {"repositories": {
         "pageInfo": {"hasNextPage": False, "endCursor": None},
-        "nodes": [{"databaseId": 1, "nameWithOwner": "FalkorDB/new-repo", "isPrivate": private,
-                   "releases": {"nodes": [
-                       {"databaseId": rid, "tagName": f"v{rid}", "isPrerelease": False, "isDraft": draft,
-                        "publishedAt": at, "description": "notes", "url": f"https://x/{rid}"}
-                       for rid, at, draft in releases]}}]}}}}
+        "nodes": [{"id": "R_1", "databaseId": 1, "nameWithOwner": "FalkorDB/new-repo", "isPrivate": private,
+                   "releases": release_page(releases, next_cursor)}]}}}}
 
 
 class ScanTest(unittest.TestCase):
@@ -31,7 +35,8 @@ class ScanTest(unittest.TestCase):
         self.assertEqual([c.args[0]["release"]["id"] for c in reviewer.call_args_list], [1])
         self.assertEqual(failures, 0)
         self.assertEqual(new_state, {"since": NOW.isoformat(),
-                                     "seen": {"1": "2026-12-10T11:50:00+00:00", "2": "2026-12-10T11:20:00+00:00"}})
+                                     "seen": {"1": "2026-12-10T11:50:00+00:00", "2": "2026-12-10T11:20:00+00:00"},
+                                     "retry": {}})
 
     def test_failed_review_is_not_marked_handled_so_next_run_retries(self):
         request = Mock(return_value=graphql((1, "2026-12-10T11:50:00Z", False), (5, "2026-12-10T11:51:00Z", False)))
@@ -39,6 +44,43 @@ class ScanTest(unittest.TestCase):
         new_state, failures = scan(ENV, {}, NOW, request, reviewer)
         self.assertEqual(failures, 1)
         self.assertEqual(list(new_state["seen"]), ["5"])
+
+    def test_failed_release_is_retried_after_it_leaves_the_window_until_it_succeeds(self):
+        request = Mock(return_value=graphql((1, "2026-12-10T11:45:00Z", False)))
+        reviewer = Mock(side_effect=RuntimeError("Google Chat returned HTTP 500"))
+        state, now = {}, NOW
+        for _ in range(6):  # three hours of failures: well past the one-hour window
+            state, failures = scan(ENV, state, now, request, reviewer)
+            self.assertEqual(failures, 1)
+            now += timedelta(minutes=30)
+        self.assertEqual(reviewer.call_count, 6)
+        self.assertEqual(state["retry"], {"1": NOW.isoformat()})
+        reviewer.side_effect = None
+        state, failures = scan(ENV, state, now, request, reviewer)
+        self.assertEqual((reviewer.call_count, failures, state["retry"]), (7, 0, {}))
+        scan(ENV, state, now + timedelta(minutes=30), request, reviewer)
+        self.assertEqual(reviewer.call_count, 7)  # handled; never reviewed again
+
+    def test_release_still_failing_after_a_day_is_given_up_with_a_warning(self):
+        request = Mock(return_value=graphql((1, "2026-12-09T11:45:00Z", False)))
+        reviewer = Mock(side_effect=RuntimeError("Google Chat returned HTTP 500"))
+        state = {"since": "2026-12-10T11:30:00+00:00", "retry": {"1": "2026-12-09T12:00:00+00:00"}}
+        with patch("builtins.print") as printed:
+            state, _ = scan(ENV, state, NOW, request, reviewer)
+        self.assertEqual(state["retry"], {})
+        self.assertIn("::warning::FalkorDB/new-repo@v1", " ".join(str(c) for c in printed.call_args_list))
+        scan(ENV, state, NOW + timedelta(minutes=30), request, reviewer)
+        self.assertEqual(reviewer.call_count, 1)
+
+    def test_reads_every_page_of_a_repositorys_releases(self):
+        request = Mock(side_effect=[
+            graphql(*[(rid, "2026-12-01T00:00:00Z", False) for rid in range(100, 200)], next_cursor="c1"),
+            {"data": {"node": {"releases": release_page([(7, "2026-12-10T11:50:00Z", False)])}}},
+        ])
+        reviewer = Mock()
+        scan(ENV, {}, NOW, request, reviewer)
+        self.assertEqual(request.call_args.args[1]["variables"], {"id": "R_1", "releasesAfter": "c1"})
+        self.assertEqual([c.args[0]["release"]["id"] for c in reviewer.call_args_list], [7])
 
     def test_only_public_repositories_are_queried_and_reviewed(self):
         request = Mock(return_value=graphql((1, "2026-12-10T11:50:00Z", False), private=True))
