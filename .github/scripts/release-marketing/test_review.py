@@ -35,6 +35,30 @@ class ReleaseReviewTest(unittest.TestCase):
         review(self.event, self.env, send, ask=self.model(""))
         send.assert_not_called()
 
+    def test_feature_is_announced_on_discord_after_chat_without_mentions(self):
+        env = {**self.env, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL": "https://discord.com/api/webhooks/1/secret"}
+        send = Mock(return_value={})
+        review(self.event, env, send, ask=self.model("Import your graph."))
+        chat, discord = send.call_args_list
+        self.assertEqual(chat.args[3], "Google Chat")
+        self.assertEqual(discord.args[0], "https://discord.com/api/webhooks/1/secret?wait=true")
+        self.assertEqual(discord.args[1], {"content": "Import your graph.\n\n" + self.event["release"]["html_url"],
+                                           "allowed_mentions": {"parse": []}})
+
+    def test_chat_failure_never_reaches_discord(self):
+        env = {**self.env, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL": "https://discord.com/api/webhooks/1/secret"}
+        send = Mock(side_effect=RuntimeError("Google Chat returned HTTP 500"))
+        with self.assertRaises(RuntimeError):
+            review(self.event, env, send, ask=self.model("Import your graph."))
+        send.assert_called_once()
+
+    def test_non_discord_announcement_url_is_rejected(self):
+        env = {**self.env, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL": "https://example.com/api/webhooks/1/secret"}
+        send = Mock(return_value={})
+        with self.assertRaisesRegex(ValueError, "Discord webhook"):
+            review(self.event, env, send, ask=self.model("Import your graph."))
+        send.assert_called_once()  # Chat only
+
     def test_dry_run_never_reaches_chat(self):
         send = Mock()
         review(self.event, {**self.env, "MARKETING_GOOGLE_CHAT_WEBHOOK_URL": ""}, send, dry_run=True,

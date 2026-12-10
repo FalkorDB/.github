@@ -116,3 +116,15 @@ def review(event: dict, env: Mapping[str, str],
             {"text": f"Social post draft for marketing review\n\n{post}\n\nRelease: {url}"},
             {}, "Google Chat")
     print("Sent draft to marketing for review.")
+
+    # Public announcement, sent last so a failure here repeats only the internal Chat
+    # draft on retry, never the public post. Optional: unset means Chat only.
+    if env.get("DISCORD_ANNOUNCEMENTS_WEBHOOK_URL"):
+        discord = urlsplit(env["DISCORD_ANNOUNCEMENTS_WEBHOOK_URL"])
+        if discord.hostname not in ("discord.com", "discordapp.com") or not discord.path.startswith("/api/webhooks/"):
+            raise ValueError("Expected a Discord webhook")
+        # wait=true makes Discord confirm the message and return it as JSON.
+        request(discord._replace(query="wait=true").geturl(),
+                {"content": f"{post}\n\n{url}", "allowed_mentions": {"parse": []}},
+                {}, "Discord")
+        print("Posted announcement to Discord.")

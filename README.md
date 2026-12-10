@@ -16,7 +16,7 @@ Organization-wide defaults and shared automation for every repository in the
 | [`SECURITY.md`](SECURITY.md) | Default security policy and vulnerability reporting process. |
 | [`.github/workflows/report-scheduled-failure.yml`](.github/workflows/report-scheduled-failure.yml) | Reusable workflow that reports failing nightly runs against `falkordb/falkordb:edge`. |
 | [`.github/workflows/release-notes.yml`](.github/workflows/release-notes.yml) | Reusable workflow that rewrites a release's auto-generated notes into user-facing ones. Its scripts live in [`.github/scripts/release-notes/`](.github/scripts/release-notes). |
-| [`.github/workflows/release-marketing.yml`](.github/workflows/release-marketing.yml) | Scheduled, organization-wide: reviews new releases in every public repository and sends noteworthy social-post drafts to marketing's Google Chat space. Its scripts live in [`.github/scripts/release-marketing/`](.github/scripts/release-marketing). |
+| [`.github/workflows/release-marketing.yml`](.github/workflows/release-marketing.yml) | Scheduled, organization-wide: reviews new releases in every public repository and sends noteworthy social-post drafts to marketing's Google Chat space, and optionally to Discord. Its scripts live in [`.github/scripts/release-marketing/`](.github/scripts/release-marketing). |
 
 ## Default community health files
 
@@ -137,8 +137,9 @@ published since the previous run (prereleases included) is reviewed from its not
 A concrete new capability or substantial user-facing improvement gets a short
 social-post draft and the release link in marketing's Google Chat space. Routine
 maintenance, empty notes and releases without a supported feature claim produce no
-message. Nothing is posted to a public social account; marketing decides what to
-publish.
+message. Optionally, the same post is also published automatically to the FalkorDB
+Discord announcements channel (see step 3); otherwise nothing is posted publicly and
+marketing decides what to publish.
 
 Setup, once, on the organization or this repository:
 
@@ -150,6 +151,12 @@ Setup, once, on the organization or this repository:
    organization** enabled. Optionally set the variable
    `RELEASE_MARKETING_COPILOT_MODEL` to pin a model; otherwise Copilot's default
    is used.
+3. Optional, to also announce on Discord: in the Discord server, open the
+   announcements channel's **Settings > Integrations > Webhooks**, create a webhook
+   and save its URL as the Actions secret `DISCORD_ANNOUNCEMENTS_WEBHOOK_URL`. These
+   posts are public and are not reviewed by a person first. They never ping
+   `@everyone`, roles or users. Discord is sent after Chat, so if Discord fails, the
+   retry may repeat the Chat draft but never the Discord post.
 
 Run it by hand with **dry-run** (the default) to print drafts without sending
 them; set **since** to review an earlier period. The releases already handled are

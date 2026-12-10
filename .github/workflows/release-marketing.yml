@@ -5,7 +5,8 @@
 # setup) and reviews each release published since the previous run with
 # GitHub Copilot. When the
 # notes describe a noteworthy user-facing feature, a social-post draft and the
-# release link go to marketing's Google Chat space. Nothing is posted publicly.
+# release link go to marketing's Google Chat space, and optionally to the
+# Discord announcements channel when DISCORD_ANNOUNCEMENTS_WEBHOOK_URL is set.
 #
 # Private repositories are never reviewed: this repository's Actions logs are
 # public. Each run reviews at most four releases; remaining releases stay
@@ -73,6 +74,7 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run || false }}
           COPILOT_MODEL: ${{ vars.RELEASE_MARKETING_COPILOT_MODEL }}
           MARKETING_GOOGLE_CHAT_WEBHOOK_URL: ${{ secrets.MARKETING_GOOGLE_CHAT_WEBHOOK_URL }}
+          DISCORD_ANNOUNCEMENTS_WEBHOOK_URL: ${{ secrets.DISCORD_ANNOUNCEMENTS_WEBHOOK_URL }}
         run: python3 scan.py
 
       # Saved even when some reviews failed, so the successful ones are not re-sent.
