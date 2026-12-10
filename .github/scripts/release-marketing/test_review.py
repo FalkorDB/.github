@@ -8,7 +8,7 @@ from review import review
 class ReleaseReviewTest(unittest.TestCase):
     def setUp(self):
         self.event = {
-            "repository": {"id": 1, "full_name": "FalkorDB/example", "private": False},
+            "repository": {"id": 1, "full_name": "FalkorDB/example"},
             "release": {"id": 2, "tag_name": "v1", "prerelease": False,
                         "body": "Add graph import", "html_url": "https://github.com/FalkorDB/example/releases/tag/v1"},
         }

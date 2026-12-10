@@ -1,4 +1,8 @@
-"""Find releases published anywhere in the organization and review each one once."""
+"""Find releases published in the organization's public repositories and review each one once.
+
+Private repositories are never reviewed: this repository is public, so its Actions logs
+are too, and nothing about a private repository may appear in them.
+"""
 import json
 import os
 from collections.abc import Callable, Mapping
@@ -15,7 +19,7 @@ INITIAL_LOOKBACK = timedelta(hours=1)
 
 QUERY = """query($org: String!, $after: String) {
   organization(login: $org) {
-    repositories(first: 50, after: $after, isFork: false, isArchived: false) {
+    repositories(first: 50, after: $after, isFork: false, isArchived: false, privacy: PUBLIC) {
       pageInfo { hasNextPage endCursor }
       nodes {
         databaseId nameWithOwner isPrivate
@@ -33,7 +37,7 @@ def parse_time(value: str) -> datetime:
 
 
 def published_releases(org: str, token: str, request: Callable) -> list[dict]:
-    """Return every non-draft release of the org's active, non-fork repositories as review events."""
+    """Return every non-draft release of the org's public, active, non-fork repositories as review events."""
     events, after = [], None
     while True:
         result = request("https://api.github.com/graphql",
@@ -44,13 +48,14 @@ def published_releases(org: str, token: str, request: Callable) -> list[dict]:
             raise RuntimeError("GitHub GraphQL query failed")
         repos = result["data"]["organization"]["repositories"]
         for repo in repos["nodes"]:
+            if repo["isPrivate"]:  # the query asks for public ones; never log or review another
+                continue
             for rel in repo["releases"]["nodes"]:
                 if rel["isDraft"] or not rel["publishedAt"]:
                     continue
                 events.append({
                     "published_at": parse_time(rel["publishedAt"]),
-                    "repository": {"id": repo["databaseId"], "full_name": repo["nameWithOwner"],
-                                   "private": repo["isPrivate"]},
+                    "repository": {"id": repo["databaseId"], "full_name": repo["nameWithOwner"]},
                     "release": {"id": rel["databaseId"], "tag_name": rel["tagName"],
                                 "prerelease": rel["isPrerelease"], "body": rel["description"],
                                 "html_url": rel["url"]},

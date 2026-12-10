@@ -85,8 +85,7 @@ def review(event: dict, env: Mapping[str, str],
         raise ValueError("Expected a Google Chat incoming webhook")
     # A stable requestId lets Chat return the original message on workflow retries.
     query = urlencode({"requestId": str(uuid5(NAMESPACE_URL, f"{repo['id']}:{release['id']}"))})
-    visibility = " (non-public repository; confirm disclosure first)" if repo["private"] else ""
     request(hook._replace(query=f"{hook.query}&{query}").geturl(),
-            {"text": f"Social post draft for marketing review{visibility}\n\n{post}\n\nRelease: {url}"},
+            {"text": f"Social post draft for marketing review\n\n{post}\n\nRelease: {url}"},
             {}, "Google Chat")
     print("Sent draft to marketing for review.")
