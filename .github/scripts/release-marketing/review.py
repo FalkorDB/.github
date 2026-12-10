@@ -26,6 +26,15 @@ class UncertainDiscordDelivery(RuntimeError):
     """Discord may have accepted the post, so this release must not be retried automatically."""
 
 
+class HTTPStatusError(RuntimeError):
+    """A service returned an explicit non-success HTTP status."""
+
+    def __init__(self, service: str, status: int) -> None:
+        self.service = service
+        self.status = status
+        super().__init__(f"{service} returned HTTP {status}")
+
+
 def ask_copilot(prompt: str) -> str:
     """Run Copilot CLI with no tools, MCP servers or secrets beyond its own token."""
     command = ["copilot", "-p", prompt, "-s", "--available-tools=", "--no-custom-instructions",
@@ -74,7 +83,7 @@ def send(url: str, payload: dict, headers: dict, service: str) -> dict:
         response = conn.getresponse()
         if not 200 <= response.status < 300:
             # Never log the webhook URL, credentials or provider response body.
-            raise RuntimeError(f"{service} returned HTTP {response.status}")
+            raise HTTPStatusError(service, response.status)
         return json.load(response)
     finally:
         conn.close()
@@ -144,6 +153,12 @@ def review(event: dict, env: Mapping[str, str],
             request(discord_url,
                     {"content": f"{post}\n\n{url}", "allowed_mentions": {"parse": []}},
                     {}, "Discord")
+        except HTTPStatusError as error:
+            if error.service == "Discord" and (error.status == 408 or error.status >= 500):
+                raise UncertainDiscordDelivery(
+                    "Discord delivery is uncertain; verify the channel before manual recovery"
+                ) from None
+            raise
         except Exception:
             raise UncertainDiscordDelivery(
                 "Discord delivery is uncertain; verify the channel before manual recovery"

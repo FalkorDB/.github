@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
-from review import UncertainDiscordDelivery
+from review import HTTPStatusError, UncertainDiscordDelivery
 from scan import MAX_REVIEWS_PER_RUN, save_state, scan
 
 NOW = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
@@ -174,6 +174,28 @@ class ScanTest(unittest.TestCase):
         state, failures = scan(env, state, NOW + timedelta(minutes=30), request, reviewer)
         self.assertEqual(failures, 0)
         reviewer.assert_not_called()
+
+    def test_explicit_discord_rejection_clears_attempt_marker_and_retries(self):
+        env = {**ENV, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL": "https://discord.com/api/webhooks/1/secret"}
+        request = Mock(return_value=graphql((7, "2026-12-10T11:50:00Z", False)))
+
+        def reject_once(event, env, request, *, before_discord, **kwargs):
+            before_discord()
+            raise HTTPStatusError("Discord", 429)
+
+        reviewer = Mock(side_effect=reject_once)
+        checkpoints = []
+        state, failures = scan(env, {}, NOW, request, reviewer, checkpoints.append)
+        self.assertEqual(failures, 1)
+        self.assertEqual(state["retry"], {"7": NOW.isoformat()})
+        self.assertEqual(state["discord_attempted"], {})
+
+        reviewer.side_effect = None
+        reviewer.return_value = None
+        reviewer.reset_mock()
+        state, failures = scan(env, state, NOW + timedelta(minutes=30), request, reviewer)
+        self.assertEqual(failures, 0)
+        reviewer.assert_called_once()
 
     def test_interrupted_discord_attempt_is_flagged_for_manual_recovery(self):
         request = Mock(return_value={"data": {"organization": {"repositories": {

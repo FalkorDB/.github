@@ -9,7 +9,7 @@ from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from review import UncertainDiscordDelivery, review, send
+from review import HTTPStatusError, UncertainDiscordDelivery, review, send
 
 # Re-scan this far behind the previous run so releases indexed late are not missed;
 # IDs already handled in that window are remembered and skipped.
@@ -176,6 +176,11 @@ def scan(env: Mapping[str, str], state: dict, now: datetime,
             failures += 1
             seen[rid] = event["published_at"]
             retry.pop(rid, None)
+            discord_attempted.pop(rid, None)
+            print(f"::error::{name}: {error}")
+        except HTTPStatusError as error:
+            failures += 1
+            retry.setdefault(rid, now)
             discord_attempted.pop(rid, None)
             print(f"::error::{name}: {error}")
         except Exception as error:  # keep going; the release is retried on later runs

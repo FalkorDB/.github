@@ -3,7 +3,7 @@ import subprocess
 import unittest
 from unittest.mock import Mock, patch
 
-from review import MAX_PROMPT_BYTES, UncertainDiscordDelivery, ask_copilot, build_prompt, review
+from review import HTTPStatusError, MAX_PROMPT_BYTES, UncertainDiscordDelivery, ask_copilot, build_prompt, review
 
 
 class ReleaseReviewTest(unittest.TestCase):
@@ -70,6 +70,19 @@ class ReleaseReviewTest(unittest.TestCase):
                    before_discord=checkpoint)
         checkpoint.assert_called_once_with()
         self.assertEqual([call.args[3] for call in send.call_args_list], ["Google Chat", "Discord"])
+
+    def test_explicit_discord_rejection_is_not_misclassified_as_uncertain(self):
+        env = {**self.env, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL": "https://discord.com/api/webhooks/1/secret"}
+        send = Mock(side_effect=[{}, HTTPStatusError("Discord", 429)])
+        with self.assertRaises(HTTPStatusError) as error:
+            review(self.event, env, send, ask=self.model("Import your graph."))
+        self.assertEqual(error.exception.status, 429)
+
+    def test_discord_server_error_is_uncertain(self):
+        env = {**self.env, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL": "https://discord.com/api/webhooks/1/secret"}
+        send = Mock(side_effect=[{}, HTTPStatusError("Discord", 500)])
+        with self.assertRaises(UncertainDiscordDelivery):
+            review(self.event, env, send, ask=self.model("Import your graph."))
 
     def test_dry_run_never_reaches_chat(self):
         send = Mock()

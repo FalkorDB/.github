@@ -157,10 +157,12 @@ Setup, once, on the organization or this repository:
    posts are public and are not reviewed by a person first. They never ping
    `@everyone`, roles or users. The webhook URL is validated before sending the
    Chat draft. Before posting, the workflow checkpoints a Discord-attempt marker.
-   If a request returns an uncertain error, the run fails and will not automatically
-   retry that release; check the channel before recovering. If a runner is forcibly
-   terminated before GitHub Actions saves its cache, the marker may be lost, so
-   verify Discord before manually rerunning a release.
+   Explicit HTTP rejections (such as a 429 rate limit) are retried normally.
+   Network failures, timeouts, and server errors can have ambiguous outcomes, so
+   the run fails and does not automatically retry those releases; check the channel
+   before recovering. If a runner is forcibly terminated before GitHub Actions
+   saves its cache, the marker may be lost, so verify Discord before manually
+   rerunning a release.
 
 Run it by hand with **dry-run** (the default) to print drafts without sending
 them; set **since** to review an earlier period. The releases already handled are
