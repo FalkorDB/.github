@@ -160,11 +160,15 @@ def scan(env: Mapping[str, str], state: dict, now: datetime,
         def before_discord() -> None:
             discord_attempted[rid] = now
             if checkpoint:
-                checkpoint({"since": stored_since.isoformat(),
-                            "seen": {str(k): v.isoformat() for k, v in seen.items()},
-                            "retry": {str(k): v.isoformat() for k, v in retry.items()},
-                            "discord_attempted": {str(k): v.isoformat()
-                                                  for k, v in discord_attempted.items()}})
+                try:
+                    checkpoint({"since": stored_since.isoformat(),
+                                "seen": {str(k): v.isoformat() for k, v in seen.items()},
+                                "retry": {str(k): v.isoformat() for k, v in retry.items()},
+                                "discord_attempted": {str(k): v.isoformat()
+                                                      for k, v in discord_attempted.items()}})
+                except Exception:
+                    discord_attempted.pop(rid, None)
+                    raise
 
         try:
             reviewer(event, env, request, dry_run=dry_run,

@@ -61,6 +61,24 @@ class ReleaseReviewTest(unittest.TestCase):
             review(self.event, env, send, ask=self.model("Import your graph."))
         send.assert_not_called()
 
+    def test_invalid_discord_port_is_rejected_before_chat(self):
+        for port in ("bad", "65536", "0"):
+            with self.subTest(port=port):
+                env = {**self.env, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL":
+                       f"https://discord.com:{port}/api/webhooks/1/secret"}
+                send = Mock()
+                with self.assertRaisesRegex(ValueError, "Discord webhook"):
+                    review(self.event, env, send, ask=self.model("Import your graph."))
+                send.assert_not_called()
+
+    def test_valid_discord_default_port_is_accepted(self):
+        env = {**self.env, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL":
+               "https://discord.com:443/api/webhooks/1/secret"}
+        send = Mock(return_value={})
+        review(self.event, env, send, ask=self.model("Import your graph."))
+        self.assertIn("https://discord.com:443/api/webhooks/1/secret?wait=true",
+                      [call.args[0] for call in send.call_args_list])
+
     def test_discord_delivery_error_is_uncertain_and_never_automatically_retried(self):
         env = {**self.env, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL": "https://discord.com/api/webhooks/1/secret"}
         send = Mock(side_effect=[{}, RuntimeError("connection lost")])

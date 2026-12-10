@@ -103,8 +103,13 @@ def review(event: dict, env: Mapping[str, str],
     if env.get("DISCORD_ANNOUNCEMENTS_WEBHOOK_URL"):
         discord = urlsplit(env["DISCORD_ANNOUNCEMENTS_WEBHOOK_URL"])
         webhook_parts = discord.path.removeprefix("/api/webhooks/").split("/")
+        try:
+            port = discord.port
+        except ValueError:
+            raise ValueError("Expected a valid Discord webhook URL") from None
         if (discord.scheme != "https" or discord.hostname not in ("discord.com", "discordapp.com")
                 or discord.username or discord.password or not discord.path.startswith("/api/webhooks/")
+                or (port is not None and not 1 <= port <= 65535)
                 or len(webhook_parts) != 2 or not all(webhook_parts)):
             raise ValueError("Expected a valid Discord webhook URL")
         query = dict(parse_qsl(discord.query))

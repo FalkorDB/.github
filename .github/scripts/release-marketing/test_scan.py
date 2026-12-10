@@ -214,6 +214,27 @@ class ScanTest(unittest.TestCase):
         self.assertNotIn("7", result["discord_attempted"])
         self.assertIn("verify the channel", " ".join(str(c) for c in printed.call_args_list))
 
+    def test_failed_pre_send_checkpoint_rolls_back_marker_and_allows_retry(self):
+        env = {**ENV, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL": "https://discord.com/api/webhooks/1/secret"}
+        request = Mock(return_value=graphql((7, "2026-12-10T11:50:00Z", False)))
+
+        def attempt_discord(event, env, request, *, before_discord, **kwargs):
+            before_discord()
+
+        reviewer = Mock(side_effect=attempt_discord)
+        checkpoint = Mock(side_effect=[OSError("disk full"), None, None])
+        state, failures = scan(env, {}, NOW, request, reviewer, checkpoint)
+        self.assertEqual(failures, 1)
+        self.assertEqual(state["retry"], {"7": NOW.isoformat()})
+        self.assertEqual(state["discord_attempted"], {})
+
+        reviewer.side_effect = None
+        reviewer.return_value = None
+        reviewer.reset_mock()
+        state, failures = scan(env, state, NOW + timedelta(minutes=30), request, reviewer)
+        self.assertEqual(failures, 0)
+        reviewer.assert_called_once()
+
     def test_save_state_replaces_file_with_complete_json(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "state.json"
