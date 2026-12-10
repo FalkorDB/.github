@@ -71,3 +71,12 @@ class ReleaseReviewTest(unittest.TestCase):
             ask_copilot("private release notes")
         self.assertNotIn("private release notes", str(error.exception))
         run.assert_called_once()
+
+    @patch.dict("os.environ", {"PATH": "/bin", "HOME": "/tmp", "GITHUB_TOKEN": "actions-token",
+                               "COPILOT_GITHUB_TOKEN": "wrong-token"}, clear=True)
+    @patch("review.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "{}", ""))
+    def test_cli_uses_actions_github_token_not_pat_token(self, run):
+        ask_copilot("prompt")
+        child_env = run.call_args.kwargs["env"]
+        self.assertEqual(child_env["GITHUB_TOKEN"], "actions-token")
+        self.assertNotIn("COPILOT_GITHUB_TOKEN", child_env)

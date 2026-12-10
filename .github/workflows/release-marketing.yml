@@ -8,8 +8,8 @@
 # release link go to marketing's Google Chat space. Nothing is posted publicly.
 #
 # Private repositories are never reviewed: this repository's Actions logs are
-# public. Which releases were handled is kept in the Actions cache; see
-# README.md for the secret and variable it uses.
+# public. Each run reviews at most four releases; remaining releases stay
+# eligible for later runs. Progress is kept in the Actions cache.
 
 name: Release marketing
 
@@ -56,7 +56,13 @@ jobs:
           restore-keys: release-marketing-state-
 
       - name: Install Copilot CLI
-        run: npm install --global --ignore-scripts @github/copilot@1.0.124
+        env:
+          COPILOT_INSTALL_DIR: ${{ runner.temp }}/release-marketing-copilot
+        run: |
+          mkdir -p "$COPILOT_INSTALL_DIR"
+          cp .github/scripts/release-marketing/package*.json "$COPILOT_INSTALL_DIR/"
+          npm ci --prefix "$COPILOT_INSTALL_DIR" --ignore-scripts
+          echo "$COPILOT_INSTALL_DIR/node_modules/.bin" >> "$GITHUB_PATH"
 
       - name: Review new releases and notify marketing if warranted
         working-directory: .github/scripts/release-marketing
@@ -65,7 +71,6 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           SINCE: ${{ inputs.since }}
           DRY_RUN: ${{ inputs.dry_run || false }}
-          COPILOT_GITHUB_TOKEN: ${{ github.token }}
           COPILOT_MODEL: ${{ vars.RELEASE_MARKETING_COPILOT_MODEL }}
           MARKETING_GOOGLE_CHAT_WEBHOOK_URL: ${{ secrets.MARKETING_GOOGLE_CHAT_WEBHOOK_URL }}
         run: python3 scan.py

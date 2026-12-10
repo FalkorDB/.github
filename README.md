@@ -157,6 +157,9 @@ kept in this repository's Actions cache, so each is reviewed once; if that state
 lost, only the last hour is reviewed again rather than the whole backlog. A failed
 review fails the run and is retried on every run for up to 24 hours; after that the
 run logs a warning naming the release so it can be reviewed by hand.
+Each run reviews at most four releases, keeping worst-case Copilot time below the
+30-minute job limit; any backlog stays eligible for the next run. Progress is
+atomically saved after each release.
 
 GitHub disables scheduled workflows in a public repository after 60 days without
 activity; re-enable it from the Actions tab if that happens.

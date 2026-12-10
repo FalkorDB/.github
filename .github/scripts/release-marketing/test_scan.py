@@ -1,8 +1,11 @@
+import json
 import unittest
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
-from scan import scan
+from scan import MAX_REVIEWS_PER_RUN, save_state, scan
 
 NOW = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
 ENV = {"ORG": "FalkorDB", "GITHUB_TOKEN": "t"}
@@ -101,6 +104,34 @@ class ScanTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must include a timezone"):
             scan({**ENV, "SINCE": "2026-12-01T00:00:00"}, {}, NOW, request, Mock())
         request.assert_not_called()
+
+    def test_review_batch_checkpoints_success_and_leaves_backlog_for_next_run(self):
+        releases = [(rid, f"2026-12-10T11:{rid:02}:00Z", False) for rid in range(40, 46)]
+        request = Mock(return_value=graphql(*releases))
+        reviewer = Mock()
+        checkpoints = []
+
+        state, failures = scan(ENV, {}, NOW, request, reviewer, checkpoints.append)
+        self.assertEqual(failures, 0)
+        self.assertEqual(reviewer.call_count, MAX_REVIEWS_PER_RUN)
+        self.assertEqual(state["since"], (NOW - timedelta(hours=1)).isoformat())
+        self.assertEqual(len(state["seen"]), MAX_REVIEWS_PER_RUN)
+        self.assertEqual(len(checkpoints), MAX_REVIEWS_PER_RUN + 1)
+        self.assertIn("seen", checkpoints[-1])
+
+        reviewer.reset_mock()
+        state, failures = scan(ENV, state, NOW + timedelta(minutes=30), request, reviewer)
+        self.assertEqual(failures, 0)
+        self.assertEqual([call.args[0]["release"]["id"] for call in reviewer.call_args_list], [44, 45])
+        self.assertEqual(state["since"], (NOW + timedelta(minutes=30)).isoformat())
+
+    def test_save_state_replaces_file_with_complete_json(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            path.write_text('{"old": true}')
+            save_state(path, {"since": NOW.isoformat(), "seen": {}, "retry": {}})
+            self.assertEqual(json.loads(path.read_text())["since"], NOW.isoformat())
+            self.assertEqual([p.name for p in path.parent.iterdir()], ["state.json"])
 
 
 if __name__ == "__main__":

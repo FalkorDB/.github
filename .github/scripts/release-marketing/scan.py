@@ -19,6 +19,9 @@ INITIAL_LOOKBACK = timedelta(hours=1)
 # A release whose review failed is retried on every run for this long, even after it
 # leaves the time window, and then given up with a warning.
 RETRY_FOR = timedelta(hours=24)
+# Four Copilot calls at the five-minute per-call timeout fit comfortably within
+# the 30-minute job limit. Remaining releases stay eligible for the next run.
+MAX_REVIEWS_PER_RUN = 4
 
 # Releases can only be ordered by creation (commit) time, not publication time, so a
 # release published today can sit behind many newer ones: read every page of them.
@@ -93,10 +96,13 @@ def published_releases(org: str, token: str, request: Callable) -> list[dict]:
 
 
 def scan(env: Mapping[str, str], state: dict, now: datetime,
-         request: Callable = send, reviewer: Callable = review) -> tuple[dict, int]:
-    """Review releases published since the last run. Returns the new state and the failure count."""
-    since = parse_time(env["SINCE"]) if env.get("SINCE") else (
-        parse_time(state["since"]) - OVERLAP if state.get("since") else now - INITIAL_LOOKBACK)
+         request: Callable = send, reviewer: Callable = review,
+         checkpoint: Callable[[dict], None] | None = None) -> tuple[dict, int]:
+    """Review a bounded batch and checkpoint completion state after each release."""
+    stored_since = parse_time(state["since"]) if state.get("since") else now - INITIAL_LOOKBACK
+    since = parse_time(env["SINCE"]) if env.get("SINCE") else stored_since - OVERLAP
+    if env.get("SINCE"):
+        stored_since = since
     seen = {int(k): parse_time(v) for k, v in state.get("seen", {}).items()}
     # Release ID -> when its review first failed; retried until RETRY_FOR has passed.
     retry = {int(k): parse_time(v) for k, v in state.get("retry", {}).items()}
@@ -105,9 +111,10 @@ def scan(env: Mapping[str, str], state: dict, now: datetime,
     events = [e for e in published_releases(env["ORG"], env["GITHUB_TOKEN"], request)
               if (e["published_at"] > since or e["release"]["id"] in retry)
               and e["release"]["id"] not in seen]
-    print(f"{len(events)} new or retried release(s) since {since.isoformat()}.")
+    pending_count = len(events)
+    print(f"{pending_count} new or retried release(s) since {since.isoformat()}.")
     failures = 0
-    for event in sorted(events, key=lambda e: e["published_at"]):
+    for event in sorted(events, key=lambda e: e["published_at"])[:MAX_REVIEWS_PER_RUN]:
         rid = event["release"]["id"]
         name = f"{event['repository']['full_name']}@{event['release']['tag_name']}"
         print(f"::group::{name}")
@@ -123,19 +130,43 @@ def scan(env: Mapping[str, str], state: dict, now: datetime,
                 print(f"::warning::{name}: still failing after {RETRY_FOR // timedelta(hours=1)} hours; "
                       "giving up, review it by hand")
                 del retry[rid]
+                seen[rid] = event["published_at"]
         print("::endgroup::")
+        if checkpoint:
+            checkpoint({"since": stored_since.isoformat(),
+                        "seen": {str(k): v.isoformat() for k, v in seen.items()},
+                        "retry": {str(k): v.isoformat() for k, v in retry.items()
+                                  if now - v < RETRY_FOR}})
 
     cutoff = now - OVERLAP
-    return {"since": now.isoformat(),
-            "seen": {str(k): v.isoformat() for k, v in seen.items() if v >= cutoff},
+    backlog = any(event["release"]["id"] not in seen for event in events)
+    new_since = stored_since if backlog else now
+    if not backlog:
+        seen = {k: v for k, v in seen.items() if v >= cutoff}
+    result = {"since": new_since.isoformat(),
+            "seen": {str(k): v.isoformat() for k, v in seen.items()},
             # Also drops entries for releases that were deleted while waiting for a retry.
-            "retry": {str(k): v.isoformat() for k, v in retry.items() if now - v < RETRY_FOR}}, failures
+            "retry": {str(k): v.isoformat() for k, v in retry.items() if now - v < RETRY_FOR}}
+    if checkpoint:
+        checkpoint(result)
+    return result, failures
+
+
+def save_state(path: Path, state: dict) -> None:
+    """Atomically replace state so an interrupted write leaves the prior file intact."""
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    with temporary.open("w") as output:
+        json.dump(state, output)
+        output.flush()
+        os.fsync(output.fileno())
+    os.replace(temporary, path)
 
 
 if __name__ == "__main__":
     path = Path(os.environ["STATE_FILE"])
     state = json.loads(path.read_text()) if path.exists() else {}
-    new_state, failed = scan(os.environ, state, datetime.now(timezone.utc))
-    path.write_text(json.dumps(new_state))
+    new_state, failed = scan(os.environ, state, datetime.now(timezone.utc),
+                             checkpoint=lambda saved: save_state(path, saved))
+    save_state(path, new_state)
     if failed:
         raise SystemExit(f"{failed} release review(s) failed")

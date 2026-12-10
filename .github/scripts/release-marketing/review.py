@@ -28,7 +28,7 @@ def ask_copilot(prompt: str) -> str:
                "--disable-builtin-mcps", "--no-ask-user", "--no-auto-update"]
     if os.environ.get("COPILOT_MODEL"):
         command += ["--model", os.environ["COPILOT_MODEL"]]
-    env = {k: os.environ[k] for k in ("PATH", "HOME", "COPILOT_GITHUB_TOKEN") if k in os.environ}
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "GITHUB_TOKEN") if k in os.environ}
     try:
         result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=300)
     except subprocess.TimeoutExpired:
