@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
+from review import HTTPStatusError, UncertainDiscordDelivery, review
 from scan import MAX_REVIEWS_PER_RUN, save_state, scan
 
 NOW = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
@@ -39,7 +40,7 @@ class ScanTest(unittest.TestCase):
         self.assertEqual(failures, 0)
         self.assertEqual(new_state, {"since": NOW.isoformat(),
                                      "seen": {"1": "2026-12-10T11:50:00+00:00", "2": "2026-12-10T11:20:00+00:00"},
-                                     "retry": {}})
+                                     "retry": {}, "discord_attempted": {}, "chat_sent": {}})
 
     def test_failed_review_is_not_marked_handled_so_next_run_retries(self):
         request = Mock(return_value=graphql((1, "2026-12-10T11:50:00Z", False), (5, "2026-12-10T11:51:00Z", False)))
@@ -151,6 +152,154 @@ class ScanTest(unittest.TestCase):
         self.assertIn("::warning::FalkorDB/new-repo@v7", " ".join(str(c) for c in printed.call_args_list))
         self.assertNotIn(7, [c.args[0]["release"]["id"] for c in reviewer.call_args_list])
         self.assertEqual(state["retry"], {})
+
+    def test_uncertain_discord_delivery_is_not_retried_automatically(self):
+        env = {**ENV, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL": "https://discord.com/api/webhooks/1/secret"}
+        request = Mock(return_value=graphql((7, "2026-12-10T11:50:00Z", False)))
+        def fail_after_attempt(event, env, request, *, before_discord, **kwargs):
+            before_discord()
+            raise UncertainDiscordDelivery("verify channel manually")
+
+        reviewer = Mock(side_effect=fail_after_attempt)
+        checkpoints = []
+        with patch("builtins.print") as printed:
+            state, failures = scan(env, {}, NOW, request, reviewer, checkpoints.append)
+        self.assertEqual(checkpoints[0]["discord_attempted"], {"7": NOW.isoformat()})
+        self.assertEqual(failures, 1)
+        self.assertEqual(state["seen"], {"7": "2026-12-10T11:50:00+00:00"})
+        self.assertEqual(state["retry"], {})
+        self.assertIn("verify channel manually", " ".join(str(c) for c in printed.call_args_list))
+
+        reviewer.reset_mock()
+        state, failures = scan(env, state, NOW + timedelta(minutes=30), request, reviewer)
+        self.assertEqual(failures, 0)
+        reviewer.assert_not_called()
+
+    def test_explicit_discord_rejection_clears_attempt_marker_and_retries(self):
+        env = {**ENV, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL": "https://discord.com/api/webhooks/1/secret"}
+        request = Mock(return_value=graphql((7, "2026-12-10T11:50:00Z", False)))
+
+        def reject_once(event, env, request, *, before_discord, **kwargs):
+            before_discord()
+            raise HTTPStatusError("Discord", 429)
+
+        reviewer = Mock(side_effect=reject_once)
+        checkpoints = []
+        state, failures = scan(env, {}, NOW, request, reviewer, checkpoints.append)
+        self.assertEqual(failures, 1)
+        self.assertEqual(state["retry"], {"7": NOW.isoformat()})
+        self.assertEqual(state["discord_attempted"], {})
+
+        reviewer.side_effect = None
+        reviewer.return_value = None
+        reviewer.reset_mock()
+        state, failures = scan(env, state, NOW + timedelta(minutes=30), request, reviewer)
+        self.assertEqual(failures, 0)
+        reviewer.assert_called_once()
+
+    def test_discord_retry_reuses_sent_draft_without_repeating_copilot_or_chat(self):
+        env = {**ENV, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL": "https://discord.com/api/webhooks/1/secret",
+               "MARKETING_GOOGLE_CHAT_WEBHOOK_URL": "https://chat.googleapis.com/v1/spaces/x/messages?key=k"}
+        graph = Mock(return_value=graphql((7, "2026-12-10T11:50:00Z", False)))
+        ask = Mock(return_value='{"post": "FalkorDB adds vector search"}')
+        discord_status = [429, None]
+
+        def deliver(url, payload, headers, service):
+            if service == "Discord" and (status := discord_status.pop(0)):
+                raise HTTPStatusError("Discord", status)
+            return {}
+
+        delivery = Mock(side_effect=deliver)
+
+        def reviewer(event, env, _request, **kwargs):
+            review(event, env, delivery, ask=ask, **kwargs)
+
+        with patch("builtins.print"):
+            state, failures = scan(env, {}, NOW, graph, reviewer, lambda s: None)
+            self.assertEqual(failures, 1)
+            self.assertEqual(state["chat_sent"], {"7": "FalkorDB adds vector search"})
+            state, failures = scan(env, state, NOW + timedelta(minutes=30), graph, reviewer, lambda s: None)
+        self.assertEqual(failures, 0)
+        ask.assert_called_once()
+        self.assertEqual([c.args[3] for c in delivery.call_args_list], ["Google Chat", "Discord", "Discord"])
+        self.assertEqual(delivery.call_args_list[2].args[1]["content"],
+                         "FalkorDB adds vector search\n\nhttps://x/7")
+        self.assertEqual(state["chat_sent"], {})
+        self.assertIn("7", state["seen"])
+
+    def test_sent_draft_is_dropped_when_discord_retries_expire(self):
+        request = Mock(return_value=graphql((7, "2026-12-10T11:50:00Z", False)))
+        state = {"since": NOW.isoformat(), "seen": {},
+                 "retry": {"7": (NOW - timedelta(days=2)).isoformat()}, "chat_sent": {"7": "draft"}}
+        reviewer = Mock()
+        with patch("builtins.print"):
+            state, _ = scan(ENV, state, NOW, request, reviewer)
+        reviewer.assert_not_called()
+        self.assertEqual(state["chat_sent"], {})
+
+    def test_sent_draft_is_not_resent_to_chat_when_discord_is_unconfigured(self):
+        request = Mock(return_value=graphql((7, "2026-12-10T11:50:00Z", False)))
+        state = {"since": NOW.isoformat(), "seen": {}, "retry": {"7": NOW.isoformat()},
+                 "chat_sent": {"7": "draft"}}
+        reviewer = Mock()
+        with patch("builtins.print"):
+            state, failures = scan(ENV, state, NOW + timedelta(minutes=30), request, reviewer)
+        reviewer.assert_not_called()
+        self.assertEqual((failures, state["chat_sent"], state["retry"]), (0, {}, {}))
+        self.assertIn("7", state["seen"])
+
+    def test_interrupted_discord_attempt_is_flagged_for_manual_recovery(self):
+        request = Mock(return_value={"data": {"organization": {"repositories": {
+            "pageInfo": {"hasNextPage": False, "endCursor": None},
+            "nodes": [{"id": "R_1", "databaseId": 1, "nameWithOwner": "FalkorDB/new-repo",
+                       "isPrivate": False, "releases": release_page(
+                           [(7, "2026-12-10T11:50:00Z", False)])}]}}}})
+        state = {"since": (NOW - timedelta(minutes=30)).isoformat(), "seen": {}, "retry": {},
+                 "discord_attempted": {"7": NOW.isoformat()}}
+        reviewer = Mock()
+        with patch("builtins.print") as printed:
+            result, failures = scan(ENV, state, NOW, request, reviewer)
+        reviewer.assert_not_called()
+        self.assertEqual(failures, 1)
+        self.assertIn("7", result["seen"])
+        self.assertNotIn("7", result["discord_attempted"])
+        self.assertIn("verify the channel", " ".join(str(c) for c in printed.call_args_list))
+
+    def test_expired_retry_with_discord_attempt_still_requires_manual_recovery(self):
+        request = Mock(return_value=graphql((7, "2026-12-10T11:50:00Z", False)))
+        old = (NOW - timedelta(days=2)).isoformat()
+        state = {"since": NOW.isoformat(), "seen": {}, "retry": {"7": old},
+                 "discord_attempted": {"7": old}, "chat_sent": {"7": "draft"}}
+        reviewer = Mock()
+        with patch("builtins.print") as printed:
+            result, failures = scan(ENV, state, NOW, request, reviewer)
+        reviewer.assert_not_called()
+        self.assertEqual(failures, 1)
+        self.assertIn("7", result["seen"])
+        output = " ".join(str(c) for c in printed.call_args_list)
+        self.assertIn("verify the channel", output)
+        self.assertNotIn("giving up", output)
+
+    def test_failed_pre_send_checkpoint_rolls_back_marker_and_allows_retry(self):
+        env = {**ENV, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL": "https://discord.com/api/webhooks/1/secret"}
+        request = Mock(return_value=graphql((7, "2026-12-10T11:50:00Z", False)))
+
+        def attempt_discord(event, env, request, *, before_discord, **kwargs):
+            before_discord()
+
+        reviewer = Mock(side_effect=attempt_discord)
+        checkpoint = Mock(side_effect=[OSError("disk full"), None, None])
+        state, failures = scan(env, {}, NOW, request, reviewer, checkpoint)
+        self.assertEqual(failures, 1)
+        self.assertEqual(state["retry"], {"7": NOW.isoformat()})
+        self.assertEqual(state["discord_attempted"], {})
+
+        reviewer.side_effect = None
+        reviewer.return_value = None
+        reviewer.reset_mock()
+        state, failures = scan(env, state, NOW + timedelta(minutes=30), request, reviewer)
+        self.assertEqual(failures, 0)
+        reviewer.assert_called_once()
 
     def test_save_state_replaces_file_with_complete_json(self):
         with TemporaryDirectory() as directory:

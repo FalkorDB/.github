@@ -3,7 +3,7 @@ import subprocess
 import unittest
 from unittest.mock import Mock, patch
 
-from review import MAX_PROMPT_BYTES, ask_copilot, build_prompt, review
+from review import HTTPStatusError, MAX_PROMPT_BYTES, UncertainDiscordDelivery, ask_copilot, build_prompt, review
 
 
 class ReleaseReviewTest(unittest.TestCase):
@@ -35,6 +35,73 @@ class ReleaseReviewTest(unittest.TestCase):
         review(self.event, self.env, send, ask=self.model(""))
         send.assert_not_called()
 
+    def test_feature_is_announced_on_discord_after_chat_without_mentions(self):
+        env = {**self.env, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL": "https://discord.com/api/webhooks/1/secret"}
+        send = Mock(return_value={})
+        checkpoint = Mock()
+        review(self.event, env, send, ask=self.model("Import your graph."), before_discord=checkpoint)
+        chat, discord = send.call_args_list
+        checkpoint.assert_called_once_with()
+        self.assertEqual(chat.args[3], "Google Chat")
+        self.assertEqual(discord.args[0], "https://discord.com/api/webhooks/1/secret?wait=true")
+        self.assertEqual(discord.args[1], {"content": "Import your graph.\n\n" + self.event["release"]["html_url"],
+                                           "allowed_mentions": {"parse": []}})
+
+    def test_chat_failure_never_reaches_discord(self):
+        env = {**self.env, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL": "https://discord.com/api/webhooks/1/secret"}
+        send = Mock(side_effect=RuntimeError("Google Chat returned HTTP 500"))
+        with self.assertRaises(RuntimeError):
+            review(self.event, env, send, ask=self.model("Import your graph."))
+        send.assert_called_once()
+
+    def test_non_discord_announcement_url_is_rejected(self):
+        env = {**self.env, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL": "https://example.com/api/webhooks/1/secret"}
+        send = Mock(return_value={})
+        with self.assertRaisesRegex(ValueError, "Discord webhook"):
+            review(self.event, env, send, ask=self.model("Import your graph."))
+        send.assert_not_called()
+
+    def test_invalid_discord_port_is_rejected_before_chat(self):
+        for port in ("bad", "65536", "0"):
+            with self.subTest(port=port):
+                env = {**self.env, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL":
+                       f"https://discord.com:{port}/api/webhooks/1/secret"}
+                send = Mock()
+                with self.assertRaisesRegex(ValueError, "Discord webhook"):
+                    review(self.event, env, send, ask=self.model("Import your graph."))
+                send.assert_not_called()
+
+    def test_valid_discord_default_port_is_accepted(self):
+        env = {**self.env, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL":
+               "https://discord.com:443/api/webhooks/1/secret"}
+        send = Mock(return_value={})
+        review(self.event, env, send, ask=self.model("Import your graph."))
+        self.assertIn("https://discord.com:443/api/webhooks/1/secret?wait=true",
+                      [call.args[0] for call in send.call_args_list])
+
+    def test_discord_delivery_error_is_uncertain_and_never_automatically_retried(self):
+        env = {**self.env, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL": "https://discord.com/api/webhooks/1/secret"}
+        send = Mock(side_effect=[{}, RuntimeError("connection lost")])
+        checkpoint = Mock()
+        with self.assertRaises(UncertainDiscordDelivery):
+            review(self.event, env, send, ask=self.model("Import your graph."),
+                   before_discord=checkpoint)
+        checkpoint.assert_called_once_with()
+        self.assertEqual([call.args[3] for call in send.call_args_list], ["Google Chat", "Discord"])
+
+    def test_explicit_discord_rejection_is_not_misclassified_as_uncertain(self):
+        env = {**self.env, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL": "https://discord.com/api/webhooks/1/secret"}
+        send = Mock(side_effect=[{}, HTTPStatusError("Discord", 429)])
+        with self.assertRaises(HTTPStatusError) as error:
+            review(self.event, env, send, ask=self.model("Import your graph."))
+        self.assertEqual(error.exception.status, 429)
+
+    def test_discord_server_error_is_uncertain(self):
+        env = {**self.env, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL": "https://discord.com/api/webhooks/1/secret"}
+        send = Mock(side_effect=[{}, HTTPStatusError("Discord", 500)])
+        with self.assertRaises(UncertainDiscordDelivery):
+            review(self.event, env, send, ask=self.model("Import your graph."))
+
     def test_dry_run_never_reaches_chat(self):
         send = Mock()
         review(self.event, {**self.env, "MARKETING_GOOGLE_CHAT_WEBHOOK_URL": ""}, send, dry_run=True,
@@ -58,12 +125,24 @@ class ReleaseReviewTest(unittest.TestCase):
         ask.assert_not_called()
 
     def test_unparseable_or_unsafe_draft_never_reaches_chat(self):
-        for ask in [Mock(return_value="I can't help with that."), self.model("<users/all>")]:
+        for ask in [Mock(return_value="I can't help with that."), self.model("<users/all>"),
+                    self.model("New in v2: see https://evil.example/claim"),
+                    self.model("Try it at www.evil.example"),
+                    self.model("Read the [docs](evil.example)"),
+                    self.model("Join discord.gg/scam"), self.model("Open HXXP://x and ftp://y"),
+                    self.model("Details at example.com/path"), self.model("Grab it from Evil.IO"),
+                    self.model("Mail admin@sub.example.dev for access")]:
             with self.subTest(output=ask.return_value):
                 send = Mock()
                 with self.assertRaises(ValueError):
                     review(self.event, self.env, send, ask=ask)
                 send.assert_not_called()
+
+    def test_dotted_names_and_versions_are_not_mistaken_for_links(self):
+        post = "FalkorDB v4.2.0 adds Node.js and Python 3.12 clients, e.g. for graph.query() and config.yaml."
+        send = Mock(return_value={})
+        review(self.event, self.env, send, ask=self.model(post))
+        self.assertIn(post, send.call_args.args[1]["text"])
 
     def test_prompt_is_bounded_after_json_escaping(self):
         source = {"project": "FalkorDB/example", "tag": "v1", "prerelease": False,
