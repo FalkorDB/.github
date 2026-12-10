@@ -16,6 +16,7 @@ Organization-wide defaults and shared automation for every repository in the
 | [`SECURITY.md`](SECURITY.md) | Default security policy and vulnerability reporting process. |
 | [`.github/workflows/report-scheduled-failure.yml`](.github/workflows/report-scheduled-failure.yml) | Reusable workflow that reports failing nightly runs against `falkordb/falkordb:edge`. |
 | [`.github/workflows/release-notes.yml`](.github/workflows/release-notes.yml) | Reusable workflow that rewrites a release's auto-generated notes into user-facing ones. Its scripts live in [`.github/scripts/release-notes/`](.github/scripts/release-notes). |
+| [`.github/workflows/release-marketing.yml`](.github/workflows/release-marketing.yml) | Scheduled, organization-wide: reviews new releases in every repository and sends noteworthy social-post drafts to marketing's Google Chat space. Its scripts live in [`.github/scripts/release-marketing/`](.github/scripts/release-marketing). |
 
 ## Default community health files
 
@@ -125,6 +126,40 @@ A leftover `## Download` section between `<!-- release-downloads:start -->` and
 to the model and is dropped.
 
 Before relying on it, run it by hand with **dry-run** on to check the output.
+
+### `release-marketing`
+
+Unlike the workflows above, this one is not called from other repositories: it runs
+here on a schedule, every 30 minutes, and covers **every** active, non-fork
+repository in the organization, including ones created later. Each release
+published since the previous run (prereleases included) is reviewed from its notes.
+A concrete new capability or substantial user-facing improvement gets a short
+social-post draft and the release link in marketing's Google Chat space. Routine
+maintenance, empty notes and releases without a supported feature claim produce no
+message. Nothing is posted to a public social account; marketing decides what to
+publish. Drafts for private repositories are flagged for disclosure review.
+
+Setup, once, on the organization or this repository:
+
+1. Create an incoming webhook in the marketing Google Chat space and save its full
+   URL as the Actions secret `MARKETING_GOOGLE_CHAT_WEBHOOK_URL`.
+2. Make the `AZURE_OPENAI_API_KEY` secret and the `AZURE_OPENAI_ENDPOINT` (and
+   optional `AZURE_OPENAI_DEPLOYMENT`) variables used by `release-notes` available
+   to this repository. Release notes are sent to that Azure deployment.
+3. Optional, to include private repositories: install a GitHub App on the
+   organization with read-only **Contents** access to all repositories, and set its
+   client ID as the variable `RELEASE_MARKETING_APP_CLIENT_ID` and its private key
+   as the secret `RELEASE_MARKETING_APP_PRIVATE_KEY`. Without it, only public
+   repositories are seen.
+
+Run it by hand with **dry-run** (the default) to print drafts without sending
+them; set **since** to review an earlier period. The releases already handled are
+kept in this repository's Actions cache, so each is reviewed once; if that state is
+lost, only the last hour is reviewed again rather than the whole backlog. A failed
+review fails the run and is retried on the next one, for up to an hour.
+
+GitHub disables scheduled workflows in a public repository after 60 days without
+activity; re-enable it from the Actions tab if that happens.
 
 ## Contributing
 

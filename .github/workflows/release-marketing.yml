@@ -1,0 +1,86 @@
+# Organization-wide release marketing.
+#
+# Every 30 minutes, lists the releases of every active, non-fork repository in
+# the organization (so new repositories are covered with no setup) and reviews
+# each release published since the previous run with Azure OpenAI. When the
+# notes describe a noteworthy user-facing feature, a social-post draft and the
+# release link go to marketing's Google Chat space. Nothing is posted publicly.
+#
+# Which releases were handled is kept in the Actions cache; see README.md for
+# the secrets, variables and optional GitHub App it uses.
+
+name: Release marketing
+
+on:
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+    inputs:
+      since:
+        description: 'Review releases published after this ISO 8601 time (e.g. 2026-12-01T00:00:00Z). Empty: since the last run.'
+        required: false
+        default: ''
+      dry_run:
+        description: 'Print drafts instead of sending them to Google Chat (and keep the saved state)'
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: release-marketing
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      STATE_FILE: ${{ github.workspace }}/.release-marketing-state.json
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/release-marketing
+
+      # Without an app, the job's own token only sees the organization's public repositories.
+      - name: Get a token that can read every repository
+        id: app
+        if: vars.RELEASE_MARKETING_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_MARKETING_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_MARKETING_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-contents: read
+          permission-metadata: read
+
+      - name: Restore handled releases
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.STATE_FILE }}
+          key: release-marketing-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: release-marketing-state-
+
+      - name: Review new releases and notify marketing if warranted
+        working-directory: .github/scripts/release-marketing
+        env:
+          ORG: ${{ github.repository_owner }}
+          GITHUB_TOKEN: ${{ steps.app.outputs.token || github.token }}
+          SINCE: ${{ inputs.since }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+          AZURE_OPENAI_API_KEY: ${{ secrets.AZURE_OPENAI_API_KEY }}
+          AZURE_OPENAI_ENDPOINT: ${{ vars.AZURE_OPENAI_ENDPOINT }}
+          AZURE_OPENAI_DEPLOYMENT: ${{ vars.AZURE_OPENAI_DEPLOYMENT }}
+          MARKETING_GOOGLE_CHAT_WEBHOOK_URL: ${{ secrets.MARKETING_GOOGLE_CHAT_WEBHOOK_URL }}
+        run: python3 scan.py
+
+      # Saved even when some reviews failed, so the successful ones are not re-sent.
+      - name: Save handled releases
+        if: ${{ always() && !inputs.dry_run && hashFiles('.release-marketing-state.json') != '' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.STATE_FILE }}
+          key: release-marketing-state-${{ github.run_id }}-${{ github.run_attempt }}
