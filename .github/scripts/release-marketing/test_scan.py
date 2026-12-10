@@ -265,6 +265,21 @@ class ScanTest(unittest.TestCase):
         self.assertNotIn("7", result["discord_attempted"])
         self.assertIn("verify the channel", " ".join(str(c) for c in printed.call_args_list))
 
+    def test_expired_retry_with_discord_attempt_still_requires_manual_recovery(self):
+        request = Mock(return_value=graphql((7, "2026-12-10T11:50:00Z", False)))
+        old = (NOW - timedelta(days=2)).isoformat()
+        state = {"since": NOW.isoformat(), "seen": {}, "retry": {"7": old},
+                 "discord_attempted": {"7": old}, "chat_sent": {"7": "draft"}}
+        reviewer = Mock()
+        with patch("builtins.print") as printed:
+            result, failures = scan(ENV, state, NOW, request, reviewer)
+        reviewer.assert_not_called()
+        self.assertEqual(failures, 1)
+        self.assertIn("7", result["seen"])
+        output = " ".join(str(c) for c in printed.call_args_list)
+        self.assertIn("verify the channel", output)
+        self.assertNotIn("giving up", output)
+
     def test_failed_pre_send_checkpoint_rolls_back_marker_and_allows_retry(self):
         env = {**ENV, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL": "https://discord.com/api/webhooks/1/secret"}
         request = Mock(return_value=graphql((7, "2026-12-10T11:50:00Z", False)))

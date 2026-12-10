@@ -142,7 +142,8 @@ def scan(env: Mapping[str, str], state: dict, now: datetime,
     # review slot, so a full batch can't silently restart their retry clock.
     for event in events:
         rid = event["release"]["id"]
-        if rid in retry and now - retry[rid] >= RETRY_FOR:
+        # A recorded Discord attempt must reach the manual-verification error below instead.
+        if rid in retry and rid not in discord_attempted and now - retry[rid] >= RETRY_FOR:
             name = f"{event['repository']['full_name']}@{event['release']['tag_name']}"
             print(f"::warning::{name}: still failing after {RETRY_FOR // timedelta(hours=1)} hours; "
                   "giving up, review it by hand")
