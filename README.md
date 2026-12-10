@@ -156,10 +156,11 @@ Setup, once, on the organization or this repository:
    and save its URL as the Actions secret `DISCORD_ANNOUNCEMENTS_WEBHOOK_URL`. These
    posts are public and are not reviewed by a person first. They never ping
    `@everyone`, roles or users. The webhook URL is validated before sending the
-   Chat draft. Before posting, the workflow checkpoints a Discord-attempt marker;
-   once a request starts, it will not automatically retry that release, because
-   Discord may have accepted a message even if its response was lost. Such outcomes
-   fail the run for manual verification; check the channel before recovering.
+   Chat draft. Before posting, the workflow checkpoints a Discord-attempt marker.
+   If a request returns an uncertain error, the run fails and will not automatically
+   retry that release; check the channel before recovering. If a runner is forcibly
+   terminated before GitHub Actions saves its cache, the marker may be lost, so
+   verify Discord before manually rerunning a release.
 
 Run it by hand with **dry-run** (the default) to print drafts without sending
 them; set **since** to review an earlier period. The releases already handled are
