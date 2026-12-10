@@ -3,7 +3,12 @@
 # A cron job has nobody watching it: GitHub only emails whoever last touched the
 # cron line, so a failing daily run would otherwise go unnoticed. Post it to
 # Google Chat instead, falling back to a tracking issue while the webhook secret
-# is not configured, so the signal is never lost.
+# is not configured or when Chat does not take the message after retries, so
+# the signal is never lost.
+#
+# A caller whose scheduled run tests more than `edge` (released versions, lint,
+# unit tests) passes `message` saying what failed; without it the alert says
+# the run against `edge` failed.
 #
 # Every client repo used to carry its own copy of this job. Call this one
 # instead, from the workflow that runs against `falkordb/falkordb:edge`:
@@ -41,6 +46,15 @@ on:
         required: false
         type: string
         default: "CI is failing against falkordb/falkordb:edge"
+      message:
+        description: >-
+          What failed, in one line, for a caller whose scheduled run is more
+          than the edge build (released versions, lint, unit tests). Replaces
+          the edge wording in the Chat message and the issue. Empty: the
+          default text, which says the run against edge failed.
+        required: false
+        type: string
+        default: ""
     secrets:
       DRIVERS_GOOGLE_CHAT_WEBHOOK_URL:
         description: >-
@@ -59,35 +73,58 @@ jobs:
       REPO: ${{ github.repository }}
       WORKFLOW: ${{ github.workflow }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      # Through the environment, never spliced into a script.
+      MESSAGE: ${{ inputs.message }}
     steps:
       - name: Notify Google Chat
+        id: chat
         if: ${{ env.DRIVERS_GOOGLE_CHAT_WEBHOOK_URL != '' }}
+        # A failed delivery must not end the job: the tracking issue below
+        # takes over, so the alert is not lost to one 429 or 5xx.
+        continue-on-error: true
         run: |
-          text=$(printf '%s\n' \
-            "*$REPO* — the daily \`$WORKFLOW\` run against \`falkordb/falkordb:edge\` failed." \
-            "<$RUN_URL|View the run>" \
-            "" \
-            "\`edge\` is an unreleased FalkorDB build, so released users are unaffected: this is an early warning that the next FalkorDB release breaks this client.")
+          if [ -n "$MESSAGE" ]; then
+            text=$(printf '%s\n' \
+              "*$REPO* — the daily \`$WORKFLOW\` run failed: $MESSAGE" \
+              "<$RUN_URL|View the run>")
+          else
+            text=$(printf '%s\n' \
+              "*$REPO* — the daily \`$WORKFLOW\` run against \`falkordb/falkordb:edge\` failed." \
+              "<$RUN_URL|View the run>" \
+              "" \
+              "\`edge\` is an unreleased FalkorDB build, so released users are unaffected: this is an early warning that the next FalkorDB release breaks this client.")
+          fi
           jq -n --arg text "$text" '{text: $text}' > payload.json
-          curl -sS --fail-with-body -X POST -H 'Content-Type: application/json' \
+          # Five tries, 15 s apart. --retry-all-errors retries HTTP
+          # errors too (with --fail-with-body), not only connection failures.
+          curl -sS --fail-with-body --retry 4 --retry-delay 15 --retry-all-errors \
+            --max-time 30 -X POST -H 'Content-Type: application/json' \
             -d @payload.json "$DRIVERS_GOOGLE_CHAT_WEBHOOK_URL"
 
-      # Fallback while the webhook secret is not configured, so the signal is
-      # never lost. Opens one issue and comments on it on subsequent failures.
+      # Fallback while the webhook secret is not configured, or when Google
+      # Chat would not take the message, so the signal is never lost. Opens one
+      # issue and comments on it on subsequent failures.
       - name: Open or update a tracking issue
-        if: ${{ env.DRIVERS_GOOGLE_CHAT_WEBHOOK_URL == '' }}
+        if: ${{ env.DRIVERS_GOOGLE_CHAT_WEBHOOK_URL == '' || steps.chat.outcome == 'failure' }}
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TITLE: ${{ inputs.issue-title }}
           LABEL: nightly-edge-failure
+          CHAT_OUTCOME: ${{ steps.chat.outcome }}
         run: |
-          body=$(printf '%s\n' \
-            "The daily \`$WORKFLOW\` run against \`falkordb/falkordb:edge\` failed." \
-            "" \
-            "$RUN_URL" \
-            "" \
-            "Set the \`DRIVERS_GOOGLE_CHAT_WEBHOOK_URL\` secret to receive this in Google Chat instead.")
+          if [ -n "$MESSAGE" ]; then
+            what="The daily \`$WORKFLOW\` run failed: $MESSAGE"
+          else
+            what="The daily \`$WORKFLOW\` run against \`falkordb/falkordb:edge\` failed."
+          fi
+          if [ "$CHAT_OUTCOME" = "failure" ]; then
+            echo "::warning::Google Chat did not accept the alert; reporting it on the tracking issue instead"
+            hint="Google Chat did not accept this alert, so it is reported here instead."
+          else
+            hint="Set the \`DRIVERS_GOOGLE_CHAT_WEBHOOK_URL\` secret to receive this in Google Chat instead."
+          fi
+          body=$(printf '%s\n' "$what" "" "$RUN_URL" "" "$hint")
           # Create the label only when it is missing: `--force` would overwrite
           # the colour and description of a pre-existing label of the same name.
           if ! gh api "repos/$GH_REPO/labels/$LABEL" --silent 2>/dev/null; then
