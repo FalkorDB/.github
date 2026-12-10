@@ -129,12 +129,20 @@ class ReleaseReviewTest(unittest.TestCase):
                     self.model("New in v2: see https://evil.example/claim"),
                     self.model("Try it at www.evil.example"),
                     self.model("Read the [docs](evil.example)"),
-                    self.model("Join discord.gg/scam"), self.model("Open HXXP://x and ftp://y")]:
+                    self.model("Join discord.gg/scam"), self.model("Open HXXP://x and ftp://y"),
+                    self.model("Details at example.com/path"), self.model("Grab it from Evil.IO"),
+                    self.model("Mail admin@sub.example.dev for access")]:
             with self.subTest(output=ask.return_value):
                 send = Mock()
                 with self.assertRaises(ValueError):
                     review(self.event, self.env, send, ask=ask)
                 send.assert_not_called()
+
+    def test_dotted_names_and_versions_are_not_mistaken_for_links(self):
+        post = "FalkorDB v4.2.0 adds Node.js and Python 3.12 clients, e.g. for graph.query() and config.yaml."
+        send = Mock(return_value={})
+        review(self.event, self.env, send, ask=self.model(post))
+        self.assertIn(post, send.call_args.args[1]["text"])
 
     def test_prompt_is_bounded_after_json_escaping(self):
         source = {"project": "FalkorDB/example", "tag": "v1", "prerelease": False,
