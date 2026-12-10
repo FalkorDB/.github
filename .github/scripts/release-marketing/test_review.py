@@ -125,7 +125,11 @@ class ReleaseReviewTest(unittest.TestCase):
         ask.assert_not_called()
 
     def test_unparseable_or_unsafe_draft_never_reaches_chat(self):
-        for ask in [Mock(return_value="I can't help with that."), self.model("<users/all>")]:
+        for ask in [Mock(return_value="I can't help with that."), self.model("<users/all>"),
+                    self.model("New in v2: see https://evil.example/claim"),
+                    self.model("Try it at www.evil.example"),
+                    self.model("Read the [docs](evil.example)"),
+                    self.model("Join discord.gg/scam"), self.model("Open HXXP://x and ftp://y")]:
             with self.subTest(output=ask.return_value):
                 send = Mock()
                 with self.assertRaises(ValueError):

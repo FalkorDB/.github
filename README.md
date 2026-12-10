@@ -155,7 +155,8 @@ Setup, once, on the organization or this repository:
    announcements channel's **Settings > Integrations > Webhooks**, create a webhook
    and save its URL as the Actions secret `DISCORD_ANNOUNCEMENTS_WEBHOOK_URL`. These
    posts are public and are not reviewed by a person first. They never ping
-   `@everyone`, roles or users. The webhook URL is validated before sending the
+   `@everyone`, roles or users, and drafts containing links are rejected, so the
+   only link posted is the release's own URL. The webhook URL is validated before sending the
    Chat draft. Before posting, the workflow checkpoints a Discord-attempt marker.
    Explicit HTTP rejections (such as a 429 rate limit) are retried normally; the
    draft already sent to Chat is saved, so retries post only to Discord without
