@@ -1,6 +1,7 @@
 import http.client
 import json
 import os
+import secrets
 import subprocess
 from collections.abc import Callable, Mapping
 from urllib.parse import urlencode, urlsplit
@@ -99,8 +100,12 @@ def review(event: dict, env: Mapping[str, str],
     if len(post) > 450 or any(c in post for c in "<>"):
         raise ValueError("Invalid draft length or Chat markup; no draft sent")
     if dry_run:
-        # Indent so text derived from untrusted notes can't form a workflow command.
+        # The runner ignores leading whitespace, so pause workflow-command processing with
+        # an unguessable token while printing text derived from untrusted release notes.
+        token = secrets.token_hex(16)
+        print(f"::stop-commands::{token}")
         print("Dry run, not sent:\n" + "\n".join("  " + line for line in post.splitlines()))
+        print(f"::{token}::")
         return
 
     url = release["html_url"]

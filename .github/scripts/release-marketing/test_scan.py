@@ -73,7 +73,7 @@ class ScanTest(unittest.TestCase):
         self.assertEqual(state["retry"], {})
         self.assertIn("::warning::FalkorDB/new-repo@v1", " ".join(str(c) for c in printed.call_args_list))
         scan(ENV, state, NOW + timedelta(minutes=30), request, reviewer)
-        self.assertEqual(reviewer.call_count, 1)
+        reviewer.assert_not_called()  # given up before another (billed) attempt
 
     def test_reads_every_page_of_a_repositorys_releases(self):
         request = Mock(side_effect=[
@@ -114,7 +114,7 @@ class ScanTest(unittest.TestCase):
         state, failures = scan(ENV, {}, NOW, request, reviewer, checkpoints.append)
         self.assertEqual(failures, 0)
         self.assertEqual(reviewer.call_count, MAX_REVIEWS_PER_RUN)
-        self.assertEqual(state["since"], (NOW - timedelta(hours=1)).isoformat())
+        self.assertEqual(state["since"], NOW.isoformat())  # next run searches from NOW - OVERLAP again
         self.assertEqual(len(state["seen"]), MAX_REVIEWS_PER_RUN)
         self.assertEqual(len(checkpoints), MAX_REVIEWS_PER_RUN + 1)
         self.assertIn("seen", checkpoints[-1])
@@ -124,6 +124,33 @@ class ScanTest(unittest.TestCase):
         self.assertEqual(failures, 0)
         self.assertEqual([call.args[0]["release"]["id"] for call in reviewer.call_args_list], [44, 45])
         self.assertEqual(state["since"], (NOW + timedelta(minutes=30)).isoformat())
+
+    def test_first_run_reviews_only_the_initial_lookback(self):
+        request = Mock(return_value=graphql((1, "2026-12-10T10:30:00Z", False), (2, "2026-12-10T11:10:00Z", False)))
+        reviewer = Mock()
+        scan(ENV, {}, NOW, request, reviewer)
+        self.assertEqual([c.args[0]["release"]["id"] for c in reviewer.call_args_list], [2])
+
+    def test_failing_retries_cannot_take_every_slot_from_a_new_release(self):
+        retries = [(rid, f"2026-12-10T10:{rid:02}:00Z", False) for rid in range(10, 10 + MAX_REVIEWS_PER_RUN)]
+        request = Mock(return_value=graphql(*retries, (99, "2026-12-10T11:50:00Z", False)))
+        reviewer = Mock(side_effect=lambda event, *a, **k: event["release"]["id"] != 99 and 1 / 0)
+        state = {"since": "2026-12-10T11:30:00+00:00",
+                 "retry": {str(rid): "2026-12-10T10:30:00+00:00" for rid, _, _ in retries}}
+        state, _ = scan(ENV, state, NOW, request, reviewer)
+        self.assertEqual(reviewer.call_args_list[0].args[0]["release"]["id"], 99)
+        self.assertIn("99", state["seen"])
+
+    def test_expired_retry_is_given_up_with_a_warning_even_when_the_batch_is_full(self):
+        new = [(rid, f"2026-12-10T11:{rid:02}:00Z", False) for rid in range(40, 40 + MAX_REVIEWS_PER_RUN)]
+        request = Mock(return_value=graphql(*new, (7, "2026-12-09T11:00:00Z", False)))
+        reviewer = Mock()
+        state = {"since": "2026-12-10T11:30:00+00:00", "retry": {"7": "2026-12-09T11:30:00+00:00"}}
+        with patch("builtins.print") as printed:
+            state, _ = scan(ENV, state, NOW, request, reviewer)
+        self.assertIn("::warning::FalkorDB/new-repo@v7", " ".join(str(c) for c in printed.call_args_list))
+        self.assertNotIn(7, [c.args[0]["release"]["id"] for c in reviewer.call_args_list])
+        self.assertEqual(state["retry"], {})
 
     def test_save_state_replaces_file_with_complete_json(self):
         with TemporaryDirectory() as directory:

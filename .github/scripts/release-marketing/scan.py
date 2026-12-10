@@ -99,10 +99,15 @@ def scan(env: Mapping[str, str], state: dict, now: datetime,
          request: Callable = send, reviewer: Callable = review,
          checkpoint: Callable[[dict], None] | None = None) -> tuple[dict, int]:
     """Review a bounded batch and checkpoint completion state after each release."""
-    stored_since = parse_time(state["since"]) if state.get("since") else now - INITIAL_LOOKBACK
-    since = parse_time(env["SINCE"]) if env.get("SINCE") else stored_since - OVERLAP
+    # `since` is where this run's search starts. `stored_since` is the watermark kept while a
+    # backlog remains; the next run searches from it minus OVERLAP, i.e. from `since` again.
     if env.get("SINCE"):
-        stored_since = since
+        since = parse_time(env["SINCE"])
+    elif state.get("since"):
+        since = parse_time(state["since"]) - OVERLAP
+    else:
+        since = now - INITIAL_LOOKBACK
+    stored_since = since + OVERLAP
     seen = {int(k): parse_time(v) for k, v in state.get("seen", {}).items()}
     # Release ID -> when its review first failed; retried until RETRY_FOR has passed.
     retry = {int(k): parse_time(v) for k, v in state.get("retry", {}).items()}
@@ -111,10 +116,24 @@ def scan(env: Mapping[str, str], state: dict, now: datetime,
     events = [e for e in published_releases(env["ORG"], env["GITHUB_TOKEN"], request)
               if (e["published_at"] > since or e["release"]["id"] in retry)
               and e["release"]["id"] not in seen]
-    pending_count = len(events)
-    print(f"{pending_count} new or retried release(s) since {since.isoformat()}.")
+    print(f"{len(events)} new or retried release(s) since {since.isoformat()}.")
+
+    # Give up on releases that have failed for RETRY_FOR here, not only when they win a
+    # review slot, so a full batch can't silently restart their retry clock.
+    for event in events:
+        rid = event["release"]["id"]
+        if rid in retry and now - retry[rid] >= RETRY_FOR:
+            name = f"{event['repository']['full_name']}@{event['release']['tag_name']}"
+            print(f"::warning::{name}: still failing after {RETRY_FOR // timedelta(hours=1)} hours; "
+                  "giving up, review it by hand")
+            del retry[rid]
+            seen[rid] = event["published_at"]
+    events = [e for e in events if e["release"]["id"] not in seen]
+
+    # New releases first, then retries, so failing releases can't take every slot.
     failures = 0
-    for event in sorted(events, key=lambda e: e["published_at"])[:MAX_REVIEWS_PER_RUN]:
+    batch = sorted(events, key=lambda e: (e["release"]["id"] in retry, e["published_at"]))
+    for event in batch[:MAX_REVIEWS_PER_RUN]:
         rid = event["release"]["id"]
         name = f"{event['repository']['full_name']}@{event['release']['tag_name']}"
         print(f"::group::{name}")
@@ -126,17 +145,11 @@ def scan(env: Mapping[str, str], state: dict, now: datetime,
             failures += 1
             print(f"::error::{name}: {error}")
             retry.setdefault(rid, now)
-            if now - retry[rid] >= RETRY_FOR:
-                print(f"::warning::{name}: still failing after {RETRY_FOR // timedelta(hours=1)} hours; "
-                      "giving up, review it by hand")
-                del retry[rid]
-                seen[rid] = event["published_at"]
         print("::endgroup::")
         if checkpoint:
             checkpoint({"since": stored_since.isoformat(),
                         "seen": {str(k): v.isoformat() for k, v in seen.items()},
-                        "retry": {str(k): v.isoformat() for k, v in retry.items()
-                                  if now - v < RETRY_FOR}})
+                        "retry": {str(k): v.isoformat() for k, v in retry.items()}})
 
     cutoff = now - OVERLAP
     backlog = any(event["release"]["id"] not in seen for event in events)

@@ -41,6 +41,15 @@ class ReleaseReviewTest(unittest.TestCase):
                ask=self.model("Import your graph."))
         send.assert_not_called()
 
+    def test_dry_run_draft_cannot_issue_workflow_commands(self):
+        with patch("builtins.print") as printed:
+            review(self.event, self.env, Mock(), dry_run=True, ask=self.model("::error::injected"))
+        lines = "\n".join(c.args[0] for c in printed.call_args_list).splitlines()
+        token = lines[0].removeprefix("::stop-commands::")
+        self.assertEqual(len(token), 32)
+        self.assertEqual(lines[-1], f"::{token}::")
+        self.assertIn("  ::error::injected", lines[1:-1])
+
     def test_empty_notes_skip_both_services(self):
         self.event["release"]["body"] = None
         send, ask = Mock(), Mock()
