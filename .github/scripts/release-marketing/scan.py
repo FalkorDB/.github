@@ -9,7 +9,7 @@ from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from review import HTTPStatusError, UncertainDiscordDelivery, review, send
+from review import UncertainDiscordDelivery, review, send
 
 # Re-scan this far behind the previous run so releases indexed late are not missed;
 # IDs already handled in that window are remembered and skipped.
@@ -114,7 +114,23 @@ def scan(env: Mapping[str, str], state: dict, now: datetime,
     # Persisted before a Discord POST. If a runner disappears before confirming
     # delivery, the next run requires manual recovery instead of reposting.
     discord_attempted = {int(k): parse_time(v) for k, v in state.get("discord_attempted", {}).items()}
+    # Release ID -> draft already delivered to Chat while its Discord post is retried, so a
+    # retry reuses it instead of re-running Copilot and sending marketing a duplicate draft.
+    chat_sent = {int(k): v for k, v in state.get("chat_sent", {}).items()}
     dry_run = env.get("DRY_RUN") == "true"
+
+    def snapshot(watermark: datetime, keep_seen: dict) -> dict:
+        live_retry = {k: v for k, v in retry.items() if now - v < RETRY_FOR}
+        return {"since": watermark.isoformat(),
+                "seen": {str(k): v.isoformat() for k, v in keep_seen.items()},
+                # Also drops entries for releases that were deleted while waiting for a retry.
+                "retry": {str(k): v.isoformat() for k, v in live_retry.items()},
+                "discord_attempted": {str(k): v.isoformat() for k, v in discord_attempted.items()},
+                "chat_sent": {str(k): v for k, v in chat_sent.items() if k in live_retry}}
+
+    def save() -> None:
+        if checkpoint:
+            checkpoint(snapshot(stored_since, seen))
 
     events = [e for e in published_releases(env["ORG"], env["GITHUB_TOKEN"], request)
               if (e["published_at"] > since or e["release"]["id"] in retry
@@ -131,6 +147,7 @@ def scan(env: Mapping[str, str], state: dict, now: datetime,
             print(f"::warning::{name}: still failing after {RETRY_FOR // timedelta(hours=1)} hours; "
                   "giving up, review it by hand")
             del retry[rid]
+            chat_sent.pop(rid, None)
             seen[rid] = event["published_at"]
     events = [e for e in events if e["release"]["id"] not in seen]
 
@@ -141,74 +158,64 @@ def scan(env: Mapping[str, str], state: dict, now: datetime,
         rid = event["release"]["id"]
         name = f"{event['repository']['full_name']}@{event['release']['tag_name']}"
         print(f"::group::{name}")
-        if rid in discord_attempted:
-            print(f"::error::{name}: Discord delivery may have completed before the previous run ended; "
-                  "verify the channel and recover manually")
+
+        def done() -> None:
             seen[rid] = event["published_at"]
             retry.pop(rid, None)
             discord_attempted.pop(rid, None)
+            chat_sent.pop(rid, None)
+
+        if rid in discord_attempted:
+            print(f"::error::{name}: Discord delivery may have completed before the previous run ended; "
+                  "verify the channel and recover manually")
+            done()
             failures += 1
             print("::endgroup::")
-            if checkpoint:
-                checkpoint({"since": stored_since.isoformat(),
-                            "seen": {str(k): v.isoformat() for k, v in seen.items()},
-                            "retry": {str(k): v.isoformat() for k, v in retry.items()},
-                            "discord_attempted": {str(k): v.isoformat()
-                                                  for k, v in discord_attempted.items()}})
+            save()
             continue
 
         def before_discord() -> None:
             discord_attempted[rid] = now
-            if checkpoint:
-                try:
-                    checkpoint({"since": stored_since.isoformat(),
-                                "seen": {str(k): v.isoformat() for k, v in seen.items()},
-                                "retry": {str(k): v.isoformat() for k, v in retry.items()},
-                                "discord_attempted": {str(k): v.isoformat()
-                                                      for k, v in discord_attempted.items()}})
-                except Exception:
-                    discord_attempted.pop(rid, None)
-                    raise
+            try:
+                save()
+            except Exception:
+                discord_attempted.pop(rid, None)
+                raise
 
+        def after_chat(post: str) -> None:
+            chat_sent[rid] = post
+            retry.setdefault(rid, now)  # keep the draft until Discord succeeds or retries expire
+            save()
+
+        discord = bool(env.get("DISCORD_ANNOUNCEMENTS_WEBHOOK_URL"))
+        if rid in chat_sent and not discord and not dry_run:
+            print("Chat draft already sent and Discord is no longer configured; done.")
+            done()
+            print("::endgroup::")
+            save()
+            continue
         try:
             reviewer(event, env, request, dry_run=dry_run,
-                     before_discord=before_discord if env.get("DISCORD_ANNOUNCEMENTS_WEBHOOK_URL") else None)
-            seen[rid] = event["published_at"]
-            retry.pop(rid, None)
-            discord_attempted.pop(rid, None)
+                     before_discord=before_discord if discord else None,
+                     after_chat=after_chat if discord else None,
+                     sent_post=chat_sent.get(rid))
+            done()
         except UncertainDiscordDelivery as error:
             failures += 1
-            seen[rid] = event["published_at"]
-            retry.pop(rid, None)
-            discord_attempted.pop(rid, None)
-            print(f"::error::{name}: {error}")
-        except HTTPStatusError as error:
-            failures += 1
-            retry.setdefault(rid, now)
-            discord_attempted.pop(rid, None)
+            done()
             print(f"::error::{name}: {error}")
         except Exception as error:  # keep going; the release is retried on later runs
             failures += 1
             print(f"::error::{name}: {error}")
             retry.setdefault(rid, now)
+            discord_attempted.pop(rid, None)
         print("::endgroup::")
-        if checkpoint:
-            checkpoint({"since": stored_since.isoformat(),
-                        "seen": {str(k): v.isoformat() for k, v in seen.items()},
-                        "retry": {str(k): v.isoformat() for k, v in retry.items()},
-                        "discord_attempted": {str(k): v.isoformat()
-                                              for k, v in discord_attempted.items()}})
+        save()
 
     cutoff = now - OVERLAP
     backlog = any(event["release"]["id"] not in seen for event in events)
-    new_since = stored_since if backlog else now
-    if not backlog:
-        seen = {k: v for k, v in seen.items() if v >= cutoff}
-    result = {"since": new_since.isoformat(),
-            "seen": {str(k): v.isoformat() for k, v in seen.items()},
-            # Also drops entries for releases that were deleted while waiting for a retry.
-            "retry": {str(k): v.isoformat() for k, v in retry.items() if now - v < RETRY_FOR},
-            "discord_attempted": {str(k): v.isoformat() for k, v in discord_attempted.items()}}
+    result = snapshot(stored_since if backlog else now,
+                      seen if backlog else {k: v for k, v in seen.items() if v >= cutoff})
     if checkpoint:
         checkpoint(result)
     return result, failures

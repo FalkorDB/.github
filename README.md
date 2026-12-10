@@ -157,7 +157,9 @@ Setup, once, on the organization or this repository:
    posts are public and are not reviewed by a person first. They never ping
    `@everyone`, roles or users. The webhook URL is validated before sending the
    Chat draft. Before posting, the workflow checkpoints a Discord-attempt marker.
-   Explicit HTTP rejections (such as a 429 rate limit) are retried normally.
+   Explicit HTTP rejections (such as a 429 rate limit) are retried normally; the
+   draft already sent to Chat is saved, so retries post only to Discord without
+   calling Copilot or resending the Chat draft.
    Network failures, timeouts, and server errors can have ambiguous outcomes, so
    the run fails and does not automatically retry those releases; check the channel
    before recovering. If a runner is forcibly terminated before GitHub Actions

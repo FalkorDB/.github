@@ -89,11 +89,35 @@ def send(url: str, payload: dict, headers: dict, service: str) -> dict:
         conn.close()
 
 
+def draft_post(event: dict, notes: str, ask: Callable[[str], str]) -> str:
+    """Ask Copilot for a draft; return "" when the release is not noteworthy."""
+    release, repo = event["release"], event["repository"]
+    source = {"project": repo["full_name"], "tag": release["tag_name"],
+              "prerelease": release["prerelease"], "notes": notes}
+    output = ask(build_prompt(source))
+    try:
+        post = json.loads(output[output.index("{"):output.rindex("}") + 1])["post"].strip()
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise ValueError("Unparseable release review; no draft sent") from None
+    if not post:
+        print("Skipping release: no noteworthy feature.")
+        return ""
+    if len(post) > 450 or any(c in post for c in "<>"):
+        raise ValueError("Invalid draft length or Chat markup; no draft sent")
+    return post
+
+
 def review(event: dict, env: Mapping[str, str],
            request: Callable[[str, dict, dict, str], dict] = send, dry_run: bool = False,
            ask: Callable[[str], str] = ask_copilot,
-           before_discord: Callable[[], None] | None = None) -> None:
-    """Review a published release and deliver only an actionable marketing draft."""
+           before_discord: Callable[[], None] | None = None,
+           after_chat: Callable[[str], None] | None = None,
+           sent_post: str | None = None) -> None:
+    """Review a published release and deliver only an actionable marketing draft.
+
+    `sent_post` is a draft already delivered to Chat on an earlier attempt; when given,
+    Copilot and Chat are skipped and only the Discord announcement is retried.
+    """
     release = event["release"]
     notes = (release["body"] or "").strip()
     if not notes:
@@ -115,37 +139,33 @@ def review(event: dict, env: Mapping[str, str],
         query = dict(parse_qsl(discord.query))
         query["wait"] = "true"
         discord_url = discord._replace(query=urlencode(query)).geturl()
-    repo = event["repository"]
-    source = {"project": repo["full_name"], "tag": release["tag_name"],
-              "prerelease": release["prerelease"], "notes": notes}
-    output = ask(build_prompt(source))
-    try:
-        post = json.loads(output[output.index("{"):output.rindex("}") + 1])["post"].strip()
-    except (ValueError, KeyError, TypeError, AttributeError):
-        raise ValueError("Unparseable release review; no draft sent") from None
-    if not post:
-        print("Skipping release: no noteworthy feature.")
-        return
-    if len(post) > 450 or any(c in post for c in "<>"):
-        raise ValueError("Invalid draft length or Chat markup; no draft sent")
-    if dry_run:
-        # The runner ignores leading whitespace, so pause workflow-command processing with
-        # an unguessable token while printing text derived from untrusted release notes.
-        token = secrets.token_hex(16)
-        print(f"::stop-commands::{token}")
-        print("Dry run, not sent:\n" + "\n".join("  " + line for line in post.splitlines()))
-        print(f"::{token}::")
-        return
-
     url = release["html_url"]
-    hook = urlsplit(env["MARKETING_GOOGLE_CHAT_WEBHOOK_URL"])
-    if hook.hostname != "chat.googleapis.com" or not hook.query:
-        raise ValueError("Expected a Google Chat incoming webhook")
-    # Send to the webhook URL unchanged: Chat rejects requestId on webhooks (HTTP 400).
-    request(hook.geturl(),
-            {"text": f"Social post draft for marketing review\n\n{post}\n\nRelease: {url}"},
-            {}, "Google Chat")
-    print("Sent draft to marketing for review.")
+    if sent_post is not None and discord_url and not dry_run:
+        post = sent_post
+        print("Chat draft already sent; retrying only the Discord announcement.")
+    else:
+        post = draft_post(event, notes, ask)
+        if not post:
+            return
+        if dry_run:
+            # The runner ignores leading whitespace, so pause workflow-command processing with
+            # an unguessable token while printing text derived from untrusted release notes.
+            token = secrets.token_hex(16)
+            print(f"::stop-commands::{token}")
+            print("Dry run, not sent:\n" + "\n".join("  " + line for line in post.splitlines()))
+            print(f"::{token}::")
+            return
+
+        hook = urlsplit(env["MARKETING_GOOGLE_CHAT_WEBHOOK_URL"])
+        if hook.hostname != "chat.googleapis.com" or not hook.query:
+            raise ValueError("Expected a Google Chat incoming webhook")
+        # Send to the webhook URL unchanged: Chat rejects requestId on webhooks (HTTP 400).
+        request(hook.geturl(),
+                {"text": f"Social post draft for marketing review\n\n{post}\n\nRelease: {url}"},
+                {}, "Google Chat")
+        print("Sent draft to marketing for review.")
+        if after_chat:
+            after_chat(post)
 
     # Public announcement is last. Its pre-send marker prevents an uncertain delivery
     # from causing an automatic duplicate; ambiguous outcomes require manual recovery.
