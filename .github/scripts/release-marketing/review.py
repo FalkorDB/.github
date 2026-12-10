@@ -19,6 +19,7 @@ mentions, invented metrics, or claims not supported by the notes.
 Reply with only a JSON object: {"post": "<draft, or empty string to skip>"}."""
 # Keeps the prompt (one command-line argument) well under Linux's 128 KiB limit.
 MAX_NOTES = 20_000
+MAX_PROMPT_BYTES = 100_000
 
 
 def ask_copilot(prompt: str) -> str:
@@ -28,10 +29,33 @@ def ask_copilot(prompt: str) -> str:
     if os.environ.get("COPILOT_MODEL"):
         command += ["--model", os.environ["COPILOT_MODEL"]]
     env = {k: os.environ[k] for k in ("PATH", "HOME", "COPILOT_GITHUB_TOKEN") if k in os.environ}
-    result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=300)
+    try:
+        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("Copilot CLI timed out; no draft sent") from None
     if result.returncode:
         raise RuntimeError(f"Copilot CLI exited with status {result.returncode}")
     return result.stdout
+
+
+def build_prompt(source: dict) -> str:
+    """Keep JSON escaping within Linux's per-argument limit, even for control characters."""
+    notes = source["notes"]
+    limit = min(len(notes), MAX_NOTES)
+    low, high = 0, limit
+    best = ""
+    while low <= high:
+        length = (low + high) // 2
+        payload = {**source, "notes": notes[:length], "notes_truncated": length < len(notes)}
+        prompt = INSTRUCTIONS + "\n\nRelease (JSON):\n" + json.dumps(payload)
+        if len(prompt.encode("utf-8")) <= MAX_PROMPT_BYTES:
+            best = prompt
+            low = length + 1
+        else:
+            high = length - 1
+    if not best:
+        raise ValueError("Release metadata exceeds the Copilot prompt limit")
+    return best
 
 
 def send(url: str, payload: dict, headers: dict, service: str) -> dict:
@@ -63,8 +87,8 @@ def review(event: dict, env: Mapping[str, str],
         return
     repo = event["repository"]
     source = {"project": repo["full_name"], "tag": release["tag_name"],
-              "prerelease": release["prerelease"], "notes": notes[:MAX_NOTES]}
-    output = ask(INSTRUCTIONS + "\n\nRelease (JSON):\n" + json.dumps(source))
+              "prerelease": release["prerelease"], "notes": notes}
+    output = ask(build_prompt(source))
     try:
         post = json.loads(output[output.index("{"):output.rindex("}") + 1])["post"].strip()
     except (ValueError, KeyError, TypeError, AttributeError):

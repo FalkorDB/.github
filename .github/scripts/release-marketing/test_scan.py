@@ -96,6 +96,12 @@ class ScanTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             scan(ENV, {}, NOW, Mock(return_value={"errors": [{"message": "x"}]}), Mock())
 
+    def test_manual_since_requires_timezone(self):
+        request = Mock()
+        with self.assertRaisesRegex(ValueError, "must include a timezone"):
+            scan({**ENV, "SINCE": "2026-12-01T00:00:00"}, {}, NOW, request, Mock())
+        request.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

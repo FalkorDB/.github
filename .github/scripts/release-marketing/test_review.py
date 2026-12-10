@@ -1,8 +1,9 @@
 import json
+import subprocess
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from review import review
+from review import MAX_PROMPT_BYTES, ask_copilot, build_prompt, review
 
 
 class ReleaseReviewTest(unittest.TestCase):
@@ -54,3 +55,19 @@ class ReleaseReviewTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     review(self.event, self.env, send, ask=ask)
                 send.assert_not_called()
+
+    def test_prompt_is_bounded_after_json_escaping(self):
+        source = {"project": "FalkorDB/example", "tag": "v1", "prerelease": False,
+                  "notes": "\U0001f600" * 20_000}
+        prompt = build_prompt(source)
+        self.assertLessEqual(len(prompt.encode("utf-8")), MAX_PROMPT_BYTES)
+        payload = json.loads(prompt.split("Release (JSON):\n")[1])
+        self.assertTrue(payload["notes_truncated"])
+
+    @patch("review.subprocess.run", side_effect=subprocess.TimeoutExpired(
+        ["copilot", "-p", "private release notes"], 300))
+    def test_timeout_error_does_not_expose_prompt(self, run):
+        with self.assertRaisesRegex(RuntimeError, "timed out") as error:
+            ask_copilot("private release notes")
+        self.assertNotIn("private release notes", str(error.exception))
+        run.assert_called_once()

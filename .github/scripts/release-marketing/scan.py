@@ -47,7 +47,10 @@ MORE_RELEASES = """query($id: ID!, $releasesAfter: String) {
 
 
 def parse_time(value: str) -> datetime:
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError("Timestamp must include a timezone, such as 2026-12-01T00:00:00Z")
+    return parsed
 
 
 def graphql(query: str, variables: dict, field: str, token: str, request: Callable) -> dict:
