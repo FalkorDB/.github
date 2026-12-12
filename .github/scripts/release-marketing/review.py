@@ -128,7 +128,7 @@ def buffer_channels(env: Mapping[str, str]) -> list[str]:
     return channels
 
 
-def _buffer_post_text(channel: str, text: str, headers: dict, request: Callable) -> str:
+def _buffer_post_text(channel: str, text: str, headers: dict, request: Callable, *, prerelease: bool) -> str:
     """Fit long Bluesky announcements while keeping the full release URL."""
     if len(text) <= BLUESKY_POST_LIMIT:
         return text
@@ -145,20 +145,21 @@ def _buffer_post_text(channel: str, text: str, headers: dict, request: Callable)
         return text
 
     body, separator, url = text.rpartition("\n\n")
-    budget = BLUESKY_POST_LIMIT - len(separator) - len(url)
+    prefix = "Prerelease: " if prerelease else ""
+    budget = BLUESKY_POST_LIMIT - len(prefix) - len(separator) - len(url)
     if not separator or budget < 2:
         return text
     shortened = body[:budget - 1]
     sentences = list(re.finditer(r"[.!?](?=\s)", shortened))
     if sentences:
-        return shortened[:sentences[-1].end()] + separator + url
-    return shortened.rsplit(maxsplit=1)[0].rstrip() + "…" + separator + url
+        return prefix + shortened[:sentences[-1].end()] + separator + url
+    return prefix + shortened.rsplit(maxsplit=1)[0].rstrip() + "…" + separator + url
 
 
-def queue_buffer(channel: str, text: str, key: str, request: Callable) -> None:
+def queue_buffer(channel: str, text: str, key: str, request: Callable, *, prerelease: bool = False) -> None:
     """Queue one post; only explicit rejections are safe to retry."""
     headers = {"Authorization": f"Bearer {key.strip()}"}
-    text = _buffer_post_text(channel, text, headers, request)
+    text = _buffer_post_text(channel, text, headers, request, prerelease=prerelease)
     payload = {"query": CREATE_POST, "variables": {"input": {
         "channelId": channel, "text": text, "schedulingType": "automatic", "mode": "addToQueue",
     }}}

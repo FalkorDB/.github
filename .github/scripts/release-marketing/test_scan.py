@@ -73,6 +73,24 @@ class ScanTest(unittest.TestCase):
                 "channelId": channel, "text": "New graph import\n\nhttps://x/7",
                 "schedulingType": "automatic", "mode": "addToQueue"})
 
+    def test_bluesky_shortening_preserves_prerelease_status_and_url(self):
+        page = graphql((7, "2026-12-10T11:50:00Z", False))
+        page["data"]["organization"]["repositories"]["nodes"][0]["releases"]["nodes"][0]["isPrerelease"] = True
+        lead = "FalkorDB adds graph imports."
+        draft = f"{lead} {'Import large graphs directly. ' * 10}This is a prerelease."
+        discovery = {"data": {"channel": {"service": "bluesky"}}}
+        request = Mock(side_effect=[page, {}, discovery, QUEUED])
+        env = {**BUFFER_ENV, "BUFFER_CHANNEL_IDS": "first"}
+
+        with patch("review.draft_post", return_value=draft):
+            _, failures = scan(env, {}, NOW, request)
+
+        self.assertEqual(failures, 0)
+        text = request.call_args.args[1]["variables"]["input"]["text"]
+        self.assertTrue(text.startswith(f"Prerelease: {lead}"))
+        self.assertTrue(text.endswith("\n\nhttps://x/7"))
+        self.assertLessEqual(len(text), 300)
+
     def test_buffer_uncertain_or_interrupted_channel_is_not_reposted(self):
         page = graphql((7, "2026-12-10T11:50:00Z", False))
         for response in (TimeoutError("test-key"), {"errors": [{"message": "test-key"}]}, {},
