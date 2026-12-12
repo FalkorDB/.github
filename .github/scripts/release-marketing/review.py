@@ -172,15 +172,17 @@ def queue_buffer(channel: str, text: str, key: str, request: Callable) -> None:
     result = (response.get("data") or {}).get("createPost")
     if errors and result is None:
         codes = {(error.get("extensions") or {}).get("code") for error in errors}
-        if codes <= {"UNAUTHORIZED", "FORBIDDEN", "NOT_FOUND", "RATE_LIMIT_EXCEEDED"}:
-            raise BufferRejection("Buffer rejected the request (authorization, resource, or rate limit)")
+        known_codes = {"UNAUTHORIZED", "FORBIDDEN", "NOT_FOUND", "RATE_LIMIT_EXCEEDED"} & codes
+        if known_codes == codes:
+            raise BufferRejection(f"Buffer rejected the request ({', '.join(sorted(known_codes))})")
     if not errors and result:
         kind = result.get("__typename")
         if kind == "PostActionSuccess" and (result.get("post") or {}).get("id"):
             return
         # Server and legacy proxy errors may occur after the post was created.
         if isinstance(kind, str) and kind.endswith("Error") and kind not in ("UnexpectedError", "RestProxyError"):
-            raise BufferRejection(f"Buffer rejected the post ({kind})")
+            detail = f" ({kind})" if re.fullmatch(r"[_A-Za-z][_0-9A-Za-z]*", kind) else ""
+            raise BufferRejection(f"Buffer rejected the post{detail}")
     raise RuntimeError("Unconfirmed Buffer response")
 
 

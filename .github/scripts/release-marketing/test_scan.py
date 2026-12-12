@@ -94,16 +94,22 @@ class ScanTest(unittest.TestCase):
 
     def test_buffer_checkpoints_explicit_rejection_before_continuing(self):
         page = graphql((7, "2026-12-10T11:50:00Z", False))
-        for rejection in (
-            {"data": {"createPost": {"__typename": "SomeNewMutationError"}}},
-            *({"data": None, "errors": [{"extensions": {"code": code}}]}
+        for rejection, message in (
+            ({"data": {"createPost": {"__typename": "SomeNewMutationError"}}},
+             "Buffer rejected the post (SomeNewMutationError)"),
+            ({"data": {"createPost": {"__typename": "Not a GraphQL name Error"}}},
+             "Buffer rejected the post"),
+            *(({"data": None, "errors": [{"extensions": {"code": code}}]},
+               f"Buffer rejected the request ({code})")
               for code in ("UNAUTHORIZED", "FORBIDDEN", "NOT_FOUND", "RATE_LIMIT_EXCEEDED")),
         ):
             with self.subTest(rejection=rejection):
                 checkpoints = []
                 request = Mock(side_effect=[page, {}, rejection, SystemExit])
-                with patch("review.draft_post", return_value="Import graphs"), self.assertRaises(SystemExit):
+                with (patch("review.draft_post", return_value="Import graphs"),
+                      patch("builtins.print") as printed, self.assertRaises(SystemExit)):
                     scan(BUFFER_ENV, {}, NOW, request, checkpoint=checkpoints.append)
+                printed.assert_any_call(f"::error::Buffer channel 1: {message}; will retry")
                 self.assertEqual(checkpoints[-2]["buffer_pending"]["7"],
                                  {"first": "pending", "second": "pending"})
                 resumed = Mock(side_effect=[page, QUEUED])
