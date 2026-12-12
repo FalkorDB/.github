@@ -3,7 +3,7 @@ import subprocess
 import unittest
 from unittest.mock import Mock, patch
 
-from review import HTTPStatusError, MAX_PROMPT_BYTES, UncertainDiscordDelivery, ask_copilot, build_prompt, review
+from review import HTTPStatusError, MAX_PROMPT_BYTES, UncertainDiscordDelivery, ask_copilot, build_prompt, queue_buffer, review
 
 
 class ReleaseReviewTest(unittest.TestCase):
@@ -17,6 +17,23 @@ class ReleaseReviewTest(unittest.TestCase):
 
     def model(self, post):
         return Mock(return_value=json.dumps({"post": post}) + "\n")
+
+    def test_buffer_shortens_only_bluesky_and_keeps_the_release_url(self):
+        url = self.event["release"]["html_url"]
+        lead = "Spring Data FalkorDB now supports constructor-based DTO projections."
+        post = lead + " " + "More supported query capabilities " * 9
+        original = post.rstrip() + "\n\n" + url
+
+        for service, expected in (("bluesky", lead + "\n\n" + url), ("twitter", original)):
+            with self.subTest(service=service):
+                send = Mock(side_effect=[
+                    {"data": {"channel": {"service": service}}},
+                    {"data": {"createPost": {"__typename": "PostActionSuccess", "post": {"id": "post"}}}},
+                ])
+                queue_buffer("channel", original, "key", send)
+                payload = send.call_args.args[1]
+                self.assertEqual(payload["variables"]["input"]["text"], expected)
+                self.assertEqual(send.call_count, 2)
 
     def test_feature_posts_only_draft_and_release_link_to_chat(self):
         send, ask = Mock(return_value={}), self.model("Import your graph.")
