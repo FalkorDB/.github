@@ -35,6 +35,21 @@ class ReleaseReviewTest(unittest.TestCase):
                 self.assertEqual(payload["variables"]["input"]["text"], expected)
                 self.assertEqual(send.call_count, 2)
 
+    def test_buffer_counts_and_keeps_complete_bluesky_graphemes(self):
+        suffix = "\n\n" + self.event["release"]["html_url"]
+        emoji = "\U0001f469\u200d\U0001f4bb"
+        body_limit = 300 - len(suffix)
+        discovery = {"data": {"channel": {"service": "bluesky"}}}
+        queued = {"data": {"createPost": {"__typename": "PostActionSuccess", "post": {"id": "post"}}}}
+
+        for body_size in (body_limit, body_limit + 1):
+            with self.subTest(body_size=body_size):
+                over_limit = body_size > body_limit
+                send = Mock(side_effect=[discovery, queued] if over_limit else [queued])
+                queue_buffer("channel", emoji * body_size + suffix, "key", send)
+                expected_body = emoji * (body_limit - 1) + "…" if over_limit else emoji * body_size
+                self.assertEqual(send.call_args.args[1]["variables"]["input"]["text"], expected_body + suffix)
+
     def test_feature_posts_only_draft_and_release_link_to_chat(self):
         send, ask = Mock(return_value={}), self.model("Import your graph.")
         review(self.event, self.env, send, ask=ask)

@@ -7,6 +7,8 @@ import subprocess
 from collections.abc import Callable, Mapping
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
+import regex
+
 
 # Schemes, www., Markdown links, and bare domains on common TLDs (example.com/path,
 # foo.io, user@site.dev). A TLD list rather than any word.word keeps Node.js, v4.2.0
@@ -43,6 +45,7 @@ CHANNEL_SERVICE = """query ReleaseChannel($input: ChannelInput!) {
   channel(input: $input) { service }
 }"""
 BLUESKY_POST_LIMIT = 300
+GRAPHEME = regex.compile(r"\X")
 
 
 class BufferRejection(RuntimeError):
@@ -130,7 +133,7 @@ def buffer_channels(env: Mapping[str, str]) -> list[str]:
 
 def _buffer_post_text(channel: str, text: str, headers: dict, request: Callable, *, prerelease: bool) -> str:
     """Fit long Bluesky announcements while keeping the full release URL."""
-    if len(text) <= BLUESKY_POST_LIMIT:
+    if len(GRAPHEME.findall(text)) <= BLUESKY_POST_LIMIT:
         return text
 
     try:
@@ -146,14 +149,16 @@ def _buffer_post_text(channel: str, text: str, headers: dict, request: Callable,
 
     body, separator, url = text.rpartition("\n\n")
     prefix = "Prerelease: " if prerelease else ""
-    budget = BLUESKY_POST_LIMIT - len(prefix) - len(separator) - len(url)
+    budget = BLUESKY_POST_LIMIT - len(GRAPHEME.findall(prefix + separator + url))
     if not separator or budget < 2:
         return text
-    shortened = body[:budget - 1]
+    clusters = GRAPHEME.findall(body)[:budget - 1]
+    shortened = "".join(clusters)
     sentences = list(re.finditer(r"[.!?](?=\s)", shortened))
     if sentences:
         return prefix + shortened[:sentences[-1].end()] + separator + url
-    return prefix + shortened.rsplit(maxsplit=1)[0].rstrip() + "…" + separator + url
+    boundary = next((i for i in range(len(clusters) - 1, 0, -1) if clusters[i].isspace()), len(clusters))
+    return prefix + "".join(clusters[:boundary]) + "…" + separator + url
 
 
 def queue_buffer(channel: str, text: str, key: str, request: Callable, *, prerelease: bool = False) -> None:
