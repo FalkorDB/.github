@@ -31,6 +31,17 @@ Reply with only a JSON object: {"post": "<draft, or empty string to skip>"}."""
 MAX_NOTES = 20_000
 MAX_PROMPT_BYTES = 100_000
 
+CREATE_POST = """mutation QueueRelease($input: CreatePostInput!) {
+  createPost(input: $input) {
+    __typename
+    ... on PostActionSuccess { post { id } }
+  }
+}"""
+
+
+class BufferRejection(RuntimeError):
+    """Buffer explicitly declined to queue a post; safe to retry."""
+
 
 class UncertainDiscordDelivery(RuntimeError):
     """Discord may have accepted the post, so this release must not be retried automatically."""
@@ -99,6 +110,46 @@ def send(url: str, payload: dict, headers: dict, service: str) -> dict:
         conn.close()
 
 
+def buffer_channels(env: Mapping[str, str]) -> list[str]:
+    """Validate the optional Buffer configuration before sending any messages."""
+    ids = env.get("BUFFER_CHANNEL_IDS", "").strip()
+    key = env.get("BUFFER_API_KEY", "").strip()
+    if not ids and not key:
+        return []
+    channels = list(dict.fromkeys(item.strip() for item in ids.split(",")))
+    if not key or not all(channels):
+        raise ValueError("Set both BUFFER_API_KEY and comma-separated BUFFER_CHANNEL_IDS")
+    return channels
+
+
+def queue_buffer(channel: str, text: str, key: str, request: Callable) -> None:
+    """Queue one post; only explicit rejections are safe to retry."""
+    payload = {"query": CREATE_POST, "variables": {"input": {
+        "channelId": channel, "text": text, "schedulingType": "automatic", "mode": "addToQueue",
+    }}}
+    try:
+        response = request("https://api.buffer.com/", payload,
+                           {"Authorization": f"Bearer {key.strip()}"}, "Buffer")
+    except HTTPStatusError as error:
+        if 400 <= error.status < 500 and error.status != 408:
+            raise BufferRejection(str(error)) from None
+        raise
+    errors = response.get("errors") or []
+    result = (response.get("data") or {}).get("createPost")
+    if errors and result is None:
+        codes = {(error.get("extensions") or {}).get("code") for error in errors}
+        if codes <= {"UNAUTHORIZED", "FORBIDDEN", "NOT_FOUND", "RATE_LIMIT_EXCEEDED"}:
+            raise BufferRejection("Buffer rejected the request (authorization, resource, or rate limit)")
+    if not errors and result:
+        kind = result.get("__typename")
+        if kind == "PostActionSuccess" and (result.get("post") or {}).get("id"):
+            return
+        # Server and legacy proxy errors may occur after the post was created.
+        if isinstance(kind, str) and kind.endswith("Error") and kind not in ("UnexpectedError", "RestProxyError"):
+            raise BufferRejection("Buffer rejected the post")
+    raise RuntimeError("Unconfirmed Buffer response")
+
+
 def draft_post(event: dict, notes: str, ask: Callable[[str], str]) -> str:
     """Ask Copilot for a draft; return "" when the release is not noteworthy."""
     release, repo = event["release"], event["repository"]
@@ -126,7 +177,8 @@ def review(event: dict, env: Mapping[str, str],
            ask: Callable[[str], str] = ask_copilot,
            before_discord: Callable[[], None] | None = None,
            after_chat: Callable[[str], None] | None = None,
-           sent_post: str | None = None) -> None:
+           sent_post: str | None = None,
+           after_discord: Callable[[], None] | None = None) -> None:
     """Review a published release and deliver only an actionable marketing draft.
 
     `sent_post` is a draft already delivered to Chat on an earlier attempt; when given,
@@ -134,7 +186,7 @@ def review(event: dict, env: Mapping[str, str],
     """
     release = event["release"]
     notes = (release["body"] or "").strip()
-    if not notes:
+    if not notes and (sent_post is None or dry_run):
         print("Skipping release: no notes.")
         return
     discord_url = None
@@ -181,8 +233,6 @@ def review(event: dict, env: Mapping[str, str],
         if after_chat:
             after_chat(post)
 
-    # Public announcement is last. Its pre-send marker prevents an uncertain delivery
-    # from causing an automatic duplicate; ambiguous outcomes require manual recovery.
     if discord_url:
         # Persist an attempt before sending. If the response is lost, never automatically
         # repeat a public post; an operator must check Discord and recover manually.
@@ -202,4 +252,6 @@ def review(event: dict, env: Mapping[str, str],
             raise UncertainDiscordDelivery(
                 "Discord delivery is uncertain; verify the channel before manual recovery"
             ) from None
+        if after_discord:
+            after_discord()
         print("Posted announcement to Discord.")

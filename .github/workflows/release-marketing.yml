@@ -7,6 +7,7 @@
 # notes describe a noteworthy user-facing feature, a social-post draft and the
 # release link go to marketing's Google Chat space, and optionally to the
 # Discord announcements channel when DISCORD_ANNOUNCEMENTS_WEBHOOK_URL is set.
+# Optionally queue the same announcement on configured Buffer channels.
 #
 # Private repositories are never reviewed: this repository's Actions logs are
 # public. Each run reviews at most four releases; remaining releases stay
@@ -24,7 +25,7 @@ on:
         required: false
         default: ''
       dry_run:
-        description: 'Print drafts instead of sending them to Google Chat (and keep the saved state)'
+        description: 'Print drafts without sending to Google Chat, Discord or Buffer (and keep the saved state)'
         type: boolean
         default: true
 
@@ -75,6 +76,8 @@ jobs:
           COPILOT_MODEL: ${{ vars.RELEASE_MARKETING_COPILOT_MODEL }}
           MARKETING_GOOGLE_CHAT_WEBHOOK_URL: ${{ secrets.MARKETING_GOOGLE_CHAT_WEBHOOK_URL }}
           DISCORD_ANNOUNCEMENTS_WEBHOOK_URL: ${{ secrets.DISCORD_ANNOUNCEMENTS_WEBHOOK_URL }}
+          BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}
+          BUFFER_CHANNEL_IDS: ${{ vars.BUFFER_CHANNEL_IDS }}
         run: python3 scan.py
 
       # Saved even when some reviews failed, so the successful ones are not re-sent.

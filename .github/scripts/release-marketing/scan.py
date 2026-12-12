@@ -9,7 +9,7 @@ from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from review import UncertainDiscordDelivery, review, send
+from review import BufferRejection, UncertainDiscordDelivery, buffer_channels, queue_buffer, review, send
 
 # Re-scan this far behind the previous run so releases indexed late are not missed;
 # IDs already handled in that window are remembered and skipped.
@@ -95,6 +95,43 @@ def published_releases(org: str, token: str, request: Callable) -> list[dict]:
         after = repos["pageInfo"]["endCursor"]
 
 
+def _deliver_buffer(channels: list[str], pending: dict[str, str], text: str, key: str,
+                    request: Callable, save: Callable[[], None]) -> bool:
+    """Checkpoint per-channel outcomes. Return whether any delivery failed."""
+    failed = False
+    for index, channel in enumerate(channels, 1):
+        if pending[channel] == "done":
+            continue
+        if pending[channel] == "sending":
+            failed = True
+            print(f"::error::Interrupted Buffer channel {index}; verify manually")
+            pending[channel] = "done"
+            save()
+            continue
+        pending[channel] = "sending"
+        try:
+            save()
+        except Exception:
+            pending[channel] = "pending"
+            raise
+        try:
+            queue_buffer(channel, text, key, request)
+        except BufferRejection as error:
+            failed = True
+            pending[channel] = "pending"
+            save()
+            print(f"::error::Buffer channel {index}: {error}; will retry")
+            continue
+        except Exception:
+            failed = True
+            print(f"::error::Buffer channel {index} delivery uncertain; verify manually")
+        else:
+            print(f"Queued announcement on Buffer channel {index}.")
+        pending[channel] = "done"
+        save()
+    return failed
+
+
 def scan(env: Mapping[str, str], state: dict, now: datetime,
          request: Callable = send, reviewer: Callable = review,
          checkpoint: Callable[[dict], None] | None = None) -> tuple[dict, int]:
@@ -114,10 +151,13 @@ def scan(env: Mapping[str, str], state: dict, now: datetime,
     # Persisted before a Discord POST. If a runner disappears before confirming
     # delivery, the next run requires manual recovery instead of reposting.
     discord_attempted = {int(k): parse_time(v) for k, v in state.get("discord_attempted", {}).items()}
-    # Release ID -> draft already delivered to Chat while its Discord post is retried, so a
-    # retry reuses it instead of re-running Copilot and sending marketing a duplicate draft.
+    discord_sent = set(map(int, state.get("discord_sent", [])))
+    # Reuse the Chat draft on retries instead of calling Copilot and sending it again.
     chat_sent = {int(k): v for k, v in state.get("chat_sent", {}).items()}
     dry_run = env.get("DRY_RUN") == "true"
+    channels = [] if dry_run else buffer_channels(env)
+    # Retain terminal Buffer outcomes so configuration changes cannot requeue them.
+    buffer_pending = {int(k): dict(v) for k, v in state.get("buffer_pending", {}).items()}
 
     def snapshot(watermark: datetime, keep_seen: dict) -> dict:
         live_retry = {k: v for k, v in retry.items() if now - v < RETRY_FOR}
@@ -126,6 +166,8 @@ def scan(env: Mapping[str, str], state: dict, now: datetime,
                 # Also drops entries for releases that were deleted while waiting for a retry.
                 "retry": {str(k): v.isoformat() for k, v in live_retry.items()},
                 "discord_attempted": {str(k): v.isoformat() for k, v in discord_attempted.items()},
+                "discord_sent": sorted(k for k in discord_sent if k in live_retry),
+                "buffer_pending": {str(k): v.copy() for k, v in buffer_pending.items() if k in live_retry},
                 "chat_sent": {str(k): v for k, v in chat_sent.items() if k in live_retry}}
 
     def save() -> None:
@@ -164,6 +206,7 @@ def scan(env: Mapping[str, str], state: dict, now: datetime,
             seen[rid] = event["published_at"]
             retry.pop(rid, None)
             discord_attempted.pop(rid, None)
+            discord_sent.discard(rid)
             chat_sent.pop(rid, None)
 
         if rid in discord_attempted:
@@ -185,22 +228,35 @@ def scan(env: Mapping[str, str], state: dict, now: datetime,
 
         def after_chat(post: str) -> None:
             chat_sent[rid] = post
-            retry.setdefault(rid, now)  # keep the draft until Discord succeeds or retries expire
+            retry.setdefault(rid, now)
+            save()
+
+        def after_discord() -> None:
+            discord_sent.add(rid)
+            discord_attempted.pop(rid, None)
+            buffer_pending.setdefault(rid, dict.fromkeys(channels, "pending"))
             save()
 
         discord = bool(env.get("DISCORD_ANNOUNCEMENTS_WEBHOOK_URL"))
-        if rid in chat_sent and not discord and not dry_run:
-            print("Chat draft already sent and Discord is no longer configured; done.")
-            done()
-            print("::endgroup::")
-            save()
-            continue
         try:
-            reviewer(event, env, request, dry_run=dry_run,
-                     before_discord=before_discord if discord else None,
-                     after_chat=after_chat if discord else None,
-                     sent_post=chat_sent.get(rid))
-            done()
+            needs_review = rid not in chat_sent or (discord and rid not in discord_sent)
+            if dry_run or needs_review:
+                reviewer(event, env, request, dry_run=dry_run,
+                         before_discord=before_discord if discord else None,
+                         after_chat=after_chat if discord or channels else None,
+                         sent_post=chat_sent.get(rid),
+                         after_discord=after_discord if discord and channels else None)
+            if channels and rid in chat_sent and (not discord or rid in discord_sent):
+                pending = buffer_pending.setdefault(rid, {})
+                for channel in channels:
+                    pending.setdefault(channel, "pending")
+                text = f"{chat_sent[rid]}\n\n{event['release']['html_url']}"
+                if _deliver_buffer(channels, pending, text, env["BUFFER_API_KEY"], request, save):
+                    failures += 1
+                if all(pending[channel] == "done" for channel in channels):
+                    done()
+            else:
+                done()
         except UncertainDiscordDelivery as error:
             failures += 1
             done()

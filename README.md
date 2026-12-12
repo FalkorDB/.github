@@ -16,7 +16,7 @@ Organization-wide defaults and shared automation for every repository in the
 | [`SECURITY.md`](SECURITY.md) | Default security policy and vulnerability reporting process. |
 | [`.github/workflows/report-scheduled-failure.yml`](.github/workflows/report-scheduled-failure.yml) | Reusable workflow that reports failing nightly runs against `falkordb/falkordb:edge`. |
 | [`.github/workflows/release-notes.yml`](.github/workflows/release-notes.yml) | Reusable workflow that rewrites a release's auto-generated notes into user-facing ones. Its scripts live in [`.github/scripts/release-notes/`](.github/scripts/release-notes). |
-| [`.github/workflows/release-marketing.yml`](.github/workflows/release-marketing.yml) | Scheduled, organization-wide: reviews new releases in every public repository and sends noteworthy social-post drafts to marketing's Google Chat space, and optionally to Discord. Its scripts live in [`.github/scripts/release-marketing/`](.github/scripts/release-marketing). |
+| [`.github/workflows/release-marketing.yml`](.github/workflows/release-marketing.yml) | Reviews public releases, sends noteworthy drafts to Google Chat, and optionally announces them on Discord and queues them in Buffer. Its scripts live in [`.github/scripts/release-marketing/`](.github/scripts/release-marketing). |
 
 ## Default community health files
 
@@ -137,9 +137,8 @@ published since the previous run (prereleases included) is reviewed from its not
 A concrete new capability or substantial user-facing improvement gets a short
 social-post draft and the release link in marketing's Google Chat space. Routine
 maintenance, empty notes and releases without a supported feature claim produce no
-message. Optionally, the same post is also published automatically to the FalkorDB
-Discord announcements channel (see step 3); otherwise nothing is posted publicly and
-marketing decides what to publish.
+message. Discord announcements and Buffer scheduling are independently optional.
+With neither configured, marketing decides what to publish.
 
 Setup, once, on the organization or this repository:
 
@@ -167,6 +166,19 @@ Setup, once, on the organization or this repository:
    before recovering. If a runner is forcibly terminated before GitHub Actions
    saves its cache, the marker may be lost, so verify Discord before manually
    rerunning a release.
+4. Optional, to queue posts in Buffer: create a [Buffer API key](https://publish.buffer.com/settings/api)
+   and store it as the Actions secret `BUFFER_API_KEY`. Follow [Buffer's channel lookup
+   guide](https://developers.buffer.com/guides/your-first-post.html) and set the Actions
+   variable `BUFFER_CHANNEL_IDS` to a comma-separated list of channel IDs. Set both
+   values or leave both unset. Use channels that accept text and a link within their
+   length limits (drafts can be 450 characters before the link).
+
+   After Chat and any configured Discord announcement succeed, each distinct Buffer
+   channel gets the same post and release link for its **next scheduled slot**, without
+   human review. Explicit rejections retry only the affected channels. For uncertain
+   outcomes, check the affected Buffer queue manually before reposting. Logs number
+   channels in configuration order, starting at 1. As with Discord, losing the Actions
+   cache can cause duplicates.
 
 Run it by hand with **dry-run** (the default) to print drafts without sending
 them; set **since** to review an earlier period. The releases already handled are
