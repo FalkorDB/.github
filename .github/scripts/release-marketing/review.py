@@ -149,6 +149,9 @@ def _buffer_post_text(channel: str, text: str, headers: dict, request: Callable,
 
     body, separator, url = text.rpartition("\n\n")
     prefix = "Prerelease: " if prerelease else ""
+    if prerelease and (label := re.match(r"pre-?release:\s*", body, re.IGNORECASE)):
+        prefix = label.group()
+        body = body[label.end():]
     budget = BLUESKY_POST_LIMIT - len(GRAPHEME.findall(prefix + separator + url))
     if not separator or budget < 2:
         return text
