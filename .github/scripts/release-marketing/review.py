@@ -134,13 +134,19 @@ def queue_buffer(channel: str, text: str, key: str, request: Callable) -> None:
         if 400 <= error.status < 500 and error.status != 408:
             raise BufferRejection(str(error)) from None
         raise
+    errors = response.get("errors") or []
     result = (response.get("data") or {}).get("createPost")
-    if not response.get("errors") and result:
-        if result.get("__typename") == "PostActionSuccess" and (result.get("post") or {}).get("id"):
-            return
+    if errors and result is None:
+        codes = {(error.get("extensions") or {}).get("code") for error in errors}
+        if codes <= {"UNAUTHORIZED", "FORBIDDEN", "NOT_FOUND"}:
+            raise BufferRejection("Buffer rejected the request (authorization or resource not found)")
+    if not errors and result:
         kind = result.get("__typename")
-        if kind in ("NotFoundError", "UnauthorizedError", "LimitReachedError", "InvalidInputError"):
-            raise BufferRejection(f"Buffer rejected the post ({kind})")
+        if kind == "PostActionSuccess" and (result.get("post") or {}).get("id"):
+            return
+        # Server and legacy proxy errors may occur after the post was created.
+        if isinstance(kind, str) and kind.endswith("Error") and kind not in ("UnexpectedError", "RestProxyError"):
+            raise BufferRejection("Buffer rejected the post")
     raise RuntimeError("Unconfirmed Buffer response")
 
 
@@ -171,7 +177,8 @@ def review(event: dict, env: Mapping[str, str],
            ask: Callable[[str], str] = ask_copilot,
            before_discord: Callable[[], None] | None = None,
            after_chat: Callable[[str], None] | None = None,
-           sent_post: str | None = None) -> None:
+           sent_post: str | None = None,
+           after_discord: Callable[[], None] | None = None) -> None:
     """Review a published release and deliver only an actionable marketing draft.
 
     `sent_post` is a draft already delivered to Chat on an earlier attempt; when given,
@@ -179,7 +186,7 @@ def review(event: dict, env: Mapping[str, str],
     """
     release = event["release"]
     notes = (release["body"] or "").strip()
-    if not notes:
+    if not notes and (sent_post is None or dry_run):
         print("Skipping release: no notes.")
         return
     discord_url = None
@@ -245,4 +252,6 @@ def review(event: dict, env: Mapping[str, str],
             raise UncertainDiscordDelivery(
                 "Discord delivery is uncertain; verify the channel before manual recovery"
             ) from None
+        if after_discord:
+            after_discord()
         print("Posted announcement to Discord.")

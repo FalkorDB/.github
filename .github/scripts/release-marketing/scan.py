@@ -106,6 +106,7 @@ def _deliver_buffer(channels: list[str], pending: dict[str, str], text: str, key
             failed = True
             print(f"::error::Interrupted Buffer channel {index}; verify manually")
             del pending[channel]
+            save()
             continue
         pending[channel] = "sending"
         try:
@@ -118,6 +119,7 @@ def _deliver_buffer(channels: list[str], pending: dict[str, str], text: str, key
         except BufferRejection as error:
             failed = True
             pending[channel] = "pending"
+            save()
             print(f"::error::Buffer channel {index}: {error}; will retry")
             continue
         except Exception:
@@ -126,6 +128,7 @@ def _deliver_buffer(channels: list[str], pending: dict[str, str], text: str, key
         else:
             print(f"Queued announcement on Buffer channel {index}.")
         del pending[channel]
+        save()
     return failed
 
 
@@ -148,12 +151,12 @@ def scan(env: Mapping[str, str], state: dict, now: datetime,
     # Persisted before a Discord POST. If a runner disappears before confirming
     # delivery, the next run requires manual recovery instead of reposting.
     discord_attempted = {int(k): parse_time(v) for k, v in state.get("discord_attempted", {}).items()}
+    discord_sent = set(map(int, state.get("discord_sent", [])))
     # Reuse the Chat draft on retries instead of calling Copilot and sending it again.
     chat_sent = {int(k): v for k, v in state.get("chat_sent", {}).items()}
     dry_run = env.get("DRY_RUN") == "true"
     channels = [] if dry_run else buffer_channels(env)
-    # Entry means Chat and any Discord delivery are complete. Only outstanding
-    # channels remain; an interrupted "sending" must not be repeated.
+    # Only outstanding Buffer channels remain; an interrupted send is never repeated.
     buffer_pending = {int(k): dict(v) for k, v in state.get("buffer_pending", {}).items()}
 
     def snapshot(watermark: datetime, keep_seen: dict) -> dict:
@@ -163,6 +166,7 @@ def scan(env: Mapping[str, str], state: dict, now: datetime,
                 # Also drops entries for releases that were deleted while waiting for a retry.
                 "retry": {str(k): v.isoformat() for k, v in live_retry.items()},
                 "discord_attempted": {str(k): v.isoformat() for k, v in discord_attempted.items()},
+                "discord_sent": sorted(k for k in discord_sent if k in live_retry),
                 "buffer_pending": {str(k): v.copy() for k, v in buffer_pending.items() if k in live_retry},
                 "chat_sent": {str(k): v for k, v in chat_sent.items() if k in live_retry}}
 
@@ -202,6 +206,7 @@ def scan(env: Mapping[str, str], state: dict, now: datetime,
             seen[rid] = event["published_at"]
             retry.pop(rid, None)
             discord_attempted.pop(rid, None)
+            discord_sent.discard(rid)
             chat_sent.pop(rid, None)
 
         if rid in discord_attempted:
@@ -226,16 +231,22 @@ def scan(env: Mapping[str, str], state: dict, now: datetime,
             retry.setdefault(rid, now)
             save()
 
+        def after_discord() -> None:
+            discord_sent.add(rid)
+            discord_attempted.pop(rid, None)
+            buffer_pending.setdefault(rid, dict.fromkeys(channels, "pending"))
+            save()
+
         discord = bool(env.get("DISCORD_ANNOUNCEMENTS_WEBHOOK_URL"))
         try:
-            needs_review = rid not in chat_sent or (discord and rid not in buffer_pending)
+            needs_review = rid not in chat_sent or (discord and rid not in discord_sent)
             if dry_run or needs_review:
                 reviewer(event, env, request, dry_run=dry_run,
                          before_discord=before_discord if discord else None,
                          after_chat=after_chat if discord or channels else None,
-                         sent_post=chat_sent.get(rid))
-            if channels and rid in chat_sent:
-                discord_attempted.pop(rid, None)
+                         sent_post=chat_sent.get(rid),
+                         after_discord=after_discord if discord and channels else None)
+            if channels and rid in chat_sent and (not discord or rid in discord_sent):
                 pending = buffer_pending.setdefault(rid, dict.fromkeys(channels, "pending"))
                 text = f"{chat_sent[rid]}\n\n{event['release']['html_url']}"
                 if _deliver_buffer(channels, pending, text, env["BUFFER_API_KEY"], request, save):
