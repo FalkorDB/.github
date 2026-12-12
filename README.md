@@ -171,10 +171,12 @@ Setup, once, on the organization or this repository:
    guide](https://developers.buffer.com/guides/your-first-post.html) and set the Actions
    variable `BUFFER_CHANNEL_IDS` to a comma-separated list of channel IDs. Set both
    values or leave both unset. Use channels that accept text and a link within their
-   length limits (drafts can be 450 characters before the link).
+   length limits (drafts can be 450 characters before the link). For channels Buffer
+   identifies as Bluesky, overlong posts are shortened to 300 graphemes, including
+   the full release link and a prerelease label when applicable.
 
    After Chat and any configured Discord announcement succeed, each distinct Buffer
-   channel gets the same post and release link for its **next scheduled slot**, without
+   channel gets the announcement and release link for its **next scheduled slot**, without
    human review. Explicit rejections retry only the affected channels. For uncertain
    outcomes, check the affected Buffer queue manually before reposting. Logs number
    channels in configuration order, starting at 1. As with Discord, losing the Actions

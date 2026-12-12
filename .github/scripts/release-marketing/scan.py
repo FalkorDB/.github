@@ -96,7 +96,7 @@ def published_releases(org: str, token: str, request: Callable) -> list[dict]:
 
 
 def _deliver_buffer(channels: list[str], pending: dict[str, str], text: str, key: str,
-                    request: Callable, save: Callable[[], None]) -> bool:
+                    request: Callable, save: Callable[[], None], *, prerelease: bool) -> bool:
     """Checkpoint per-channel outcomes. Return whether any delivery failed."""
     failed = False
     for index, channel in enumerate(channels, 1):
@@ -115,7 +115,7 @@ def _deliver_buffer(channels: list[str], pending: dict[str, str], text: str, key
             pending[channel] = "pending"
             raise
         try:
-            queue_buffer(channel, text, key, request)
+            queue_buffer(channel, text, key, request, prerelease=prerelease)
         except BufferRejection as error:
             failed = True
             pending[channel] = "pending"
@@ -251,7 +251,8 @@ def scan(env: Mapping[str, str], state: dict, now: datetime,
                 for channel in channels:
                     pending.setdefault(channel, "pending")
                 text = f"{chat_sent[rid]}\n\n{event['release']['html_url']}"
-                if _deliver_buffer(channels, pending, text, env["BUFFER_API_KEY"], request, save):
+                if _deliver_buffer(channels, pending, text, env["BUFFER_API_KEY"], request, save,
+                                   prerelease=event["release"]["prerelease"]):
                     failures += 1
                 if all(pending[channel] == "done" for channel in channels):
                     done()

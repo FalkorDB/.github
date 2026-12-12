@@ -73,6 +73,26 @@ class ScanTest(unittest.TestCase):
                 "channelId": channel, "text": "New graph import\n\nhttps://x/7",
                 "schedulingType": "automatic", "mode": "addToQueue"})
 
+    def test_bluesky_shortening_preserves_prerelease_status_and_url(self):
+        page = graphql((7, "2026-12-10T11:50:00Z", False))
+        page["data"]["organization"]["repositories"]["nodes"][0]["releases"]["nodes"][0]["isPrerelease"] = True
+        lead = "FalkorDB adds graph imports."
+        discovery = {"data": {"channel": {"service": "bluesky"}}}
+        env = {**BUFFER_ENV, "BUFFER_CHANNEL_IDS": "first"}
+
+        for label in ("", "Prerelease: ", "Pre-release: "):
+            with self.subTest(label=label):
+                draft = f"{label}{lead} {'Import large graphs directly. ' * 10}This is a prerelease."
+                request = Mock(side_effect=[page, {}, discovery, QUEUED])
+                with patch("review.draft_post", return_value=draft):
+                    _, failures = scan(env, {}, NOW, request)
+
+                self.assertEqual(failures, 0)
+                text = request.call_args.args[1]["variables"]["input"]["text"]
+                self.assertTrue(text.startswith(f"{label or 'Prerelease: '}{lead}"), text)
+                self.assertTrue(text.endswith("\n\nhttps://x/7"))
+                self.assertLessEqual(len(text), 300)
+
     def test_buffer_uncertain_or_interrupted_channel_is_not_reposted(self):
         page = graphql((7, "2026-12-10T11:50:00Z", False))
         for response in (TimeoutError("test-key"), {"errors": [{"message": "test-key"}]}, {},
@@ -94,16 +114,22 @@ class ScanTest(unittest.TestCase):
 
     def test_buffer_checkpoints_explicit_rejection_before_continuing(self):
         page = graphql((7, "2026-12-10T11:50:00Z", False))
-        for rejection in (
-            {"data": {"createPost": {"__typename": "SomeNewMutationError"}}},
-            *({"data": None, "errors": [{"extensions": {"code": code}}]}
+        for rejection, message in (
+            ({"data": {"createPost": {"__typename": "SomeNewMutationError"}}},
+             "Buffer rejected the post (SomeNewMutationError)"),
+            ({"data": {"createPost": {"__typename": "Not a GraphQL name Error"}}},
+             "Buffer rejected the post"),
+            *(({"data": None, "errors": [{"extensions": {"code": code}}]},
+               f"Buffer rejected the request ({code})")
               for code in ("UNAUTHORIZED", "FORBIDDEN", "NOT_FOUND", "RATE_LIMIT_EXCEEDED")),
         ):
             with self.subTest(rejection=rejection):
                 checkpoints = []
                 request = Mock(side_effect=[page, {}, rejection, SystemExit])
-                with patch("review.draft_post", return_value="Import graphs"), self.assertRaises(SystemExit):
+                with (patch("review.draft_post", return_value="Import graphs"),
+                      patch("builtins.print") as printed, self.assertRaises(SystemExit)):
                     scan(BUFFER_ENV, {}, NOW, request, checkpoint=checkpoints.append)
+                printed.assert_any_call(f"::error::Buffer channel 1: {message}; will retry")
                 self.assertEqual(checkpoints[-2]["buffer_pending"]["7"],
                                  {"first": "pending", "second": "pending"})
                 resumed = Mock(side_effect=[page, QUEUED])

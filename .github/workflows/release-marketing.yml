@@ -66,6 +66,11 @@ jobs:
           npm ci --prefix "$COPILOT_INSTALL_DIR" --ignore-scripts
           echo "$COPILOT_INSTALL_DIR/node_modules/.bin" >> "$GITHUB_PATH"
 
+      - name: Install release marketing Python dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/release-marketing-python"
+          "$RUNNER_TEMP/release-marketing-python/bin/python" -m pip install --only-binary=:all: -r .github/scripts/release-marketing/requirements.txt
+
       - name: Review new releases and notify marketing if warranted
         working-directory: .github/scripts/release-marketing
         env:
@@ -78,7 +83,8 @@ jobs:
           DISCORD_ANNOUNCEMENTS_WEBHOOK_URL: ${{ secrets.DISCORD_ANNOUNCEMENTS_WEBHOOK_URL }}
           BUFFER_API_KEY: ${{ secrets.BUFFER_API_KEY }}
           BUFFER_CHANNEL_IDS: ${{ vars.BUFFER_CHANNEL_IDS }}
-        run: python3 scan.py
+        run: |
+          "$RUNNER_TEMP/release-marketing-python/bin/python" scan.py
 
       # Saved even when some reviews failed, so the successful ones are not re-sent.
       - name: Save handled releases

@@ -7,6 +7,8 @@ import subprocess
 from collections.abc import Callable, Mapping
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
+import regex
+
 
 # Schemes, www., Markdown links, and bare domains on common TLDs (example.com/path,
 # foo.io, user@site.dev). A TLD list rather than any word.word keeps Node.js, v4.2.0
@@ -37,6 +39,13 @@ CREATE_POST = """mutation QueueRelease($input: CreatePostInput!) {
     ... on PostActionSuccess { post { id } }
   }
 }"""
+
+
+CHANNEL_SERVICE = """query ReleaseChannel($input: ChannelInput!) {
+  channel(input: $input) { service }
+}"""
+BLUESKY_POST_LIMIT = 300
+GRAPHEME = regex.compile(r"\X")
 
 
 class BufferRejection(RuntimeError):
@@ -122,14 +131,48 @@ def buffer_channels(env: Mapping[str, str]) -> list[str]:
     return channels
 
 
-def queue_buffer(channel: str, text: str, key: str, request: Callable) -> None:
+def _buffer_post_text(channel: str, text: str, headers: dict, request: Callable, *, prerelease: bool) -> str:
+    """Fit long Bluesky announcements while keeping the full release URL."""
+    if len(GRAPHEME.findall(text)) <= BLUESKY_POST_LIMIT:
+        return text
+
+    try:
+        response = request("https://api.buffer.com/", {
+            "query": CHANNEL_SERVICE, "variables": {"input": {"id": channel}},
+        }, headers, "Buffer")
+    except (OSError, http.client.HTTPException, HTTPStatusError, ValueError):
+        # Channel discovery is optional for keys scoped only to posting.
+        return text
+    service = ((response.get("data") or {}).get("channel") or {}).get("service")
+    if service != "bluesky":
+        return text
+
+    body, separator, url = text.rpartition("\n\n")
+    prefix = "Prerelease: " if prerelease else ""
+    if prerelease and (label := re.match(r"pre-?release:\s*", body, re.IGNORECASE)):
+        prefix = label.group()
+        body = body[label.end():]
+    budget = BLUESKY_POST_LIMIT - len(GRAPHEME.findall(prefix + separator + url))
+    if not separator or budget < 2:
+        return text
+    clusters = GRAPHEME.findall(body)[:budget - 1]
+    shortened = "".join(clusters)
+    sentences = list(re.finditer(r"[.!?](?=\s)", shortened))
+    if sentences:
+        return prefix + shortened[:sentences[-1].end()] + separator + url
+    boundary = next((i for i in range(len(clusters) - 1, 0, -1) if clusters[i].isspace()), len(clusters))
+    return prefix + "".join(clusters[:boundary]) + "…" + separator + url
+
+
+def queue_buffer(channel: str, text: str, key: str, request: Callable, *, prerelease: bool = False) -> None:
     """Queue one post; only explicit rejections are safe to retry."""
+    headers = {"Authorization": f"Bearer {key.strip()}"}
+    text = _buffer_post_text(channel, text, headers, request, prerelease=prerelease)
     payload = {"query": CREATE_POST, "variables": {"input": {
         "channelId": channel, "text": text, "schedulingType": "automatic", "mode": "addToQueue",
     }}}
     try:
-        response = request("https://api.buffer.com/", payload,
-                           {"Authorization": f"Bearer {key.strip()}"}, "Buffer")
+        response = request("https://api.buffer.com/", payload, headers, "Buffer")
     except HTTPStatusError as error:
         if 400 <= error.status < 500 and error.status != 408:
             raise BufferRejection(str(error)) from None
@@ -138,15 +181,17 @@ def queue_buffer(channel: str, text: str, key: str, request: Callable) -> None:
     result = (response.get("data") or {}).get("createPost")
     if errors and result is None:
         codes = {(error.get("extensions") or {}).get("code") for error in errors}
-        if codes <= {"UNAUTHORIZED", "FORBIDDEN", "NOT_FOUND", "RATE_LIMIT_EXCEEDED"}:
-            raise BufferRejection("Buffer rejected the request (authorization, resource, or rate limit)")
+        known_codes = {"UNAUTHORIZED", "FORBIDDEN", "NOT_FOUND", "RATE_LIMIT_EXCEEDED"} & codes
+        if known_codes == codes:
+            raise BufferRejection(f"Buffer rejected the request ({', '.join(sorted(known_codes))})")
     if not errors and result:
         kind = result.get("__typename")
         if kind == "PostActionSuccess" and (result.get("post") or {}).get("id"):
             return
         # Server and legacy proxy errors may occur after the post was created.
         if isinstance(kind, str) and kind.endswith("Error") and kind not in ("UnexpectedError", "RestProxyError"):
-            raise BufferRejection("Buffer rejected the post")
+            detail = f" ({kind})" if re.fullmatch(r"[_A-Za-z][_0-9A-Za-z]*", kind) else ""
+            raise BufferRejection(f"Buffer rejected the post{detail}")
     raise RuntimeError("Unconfirmed Buffer response")
 
 
