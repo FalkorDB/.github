@@ -97,15 +97,15 @@ def published_releases(org: str, token: str, request: Callable) -> list[dict]:
 
 def _deliver_buffer(channels: list[str], pending: dict[str, str], text: str, key: str,
                     request: Callable, save: Callable[[], None]) -> bool:
-    """Leave only retryable channels pending. Return whether any delivery failed."""
+    """Checkpoint per-channel outcomes. Return whether any delivery failed."""
     failed = False
     for index, channel in enumerate(channels, 1):
-        if channel not in pending:
+        if pending[channel] == "done":
             continue
         if pending[channel] == "sending":
             failed = True
             print(f"::error::Interrupted Buffer channel {index}; verify manually")
-            del pending[channel]
+            pending[channel] = "done"
             save()
             continue
         pending[channel] = "sending"
@@ -127,7 +127,7 @@ def _deliver_buffer(channels: list[str], pending: dict[str, str], text: str, key
             print(f"::error::Buffer channel {index} delivery uncertain; verify manually")
         else:
             print(f"Queued announcement on Buffer channel {index}.")
-        del pending[channel]
+        pending[channel] = "done"
         save()
     return failed
 
@@ -156,7 +156,7 @@ def scan(env: Mapping[str, str], state: dict, now: datetime,
     chat_sent = {int(k): v for k, v in state.get("chat_sent", {}).items()}
     dry_run = env.get("DRY_RUN") == "true"
     channels = [] if dry_run else buffer_channels(env)
-    # Only outstanding Buffer channels remain; an interrupted send is never repeated.
+    # Retain terminal Buffer outcomes so configuration changes cannot requeue them.
     buffer_pending = {int(k): dict(v) for k, v in state.get("buffer_pending", {}).items()}
 
     def snapshot(watermark: datetime, keep_seen: dict) -> dict:
@@ -247,11 +247,13 @@ def scan(env: Mapping[str, str], state: dict, now: datetime,
                          sent_post=chat_sent.get(rid),
                          after_discord=after_discord if discord and channels else None)
             if channels and rid in chat_sent and (not discord or rid in discord_sent):
-                pending = buffer_pending.setdefault(rid, dict.fromkeys(channels, "pending"))
+                pending = buffer_pending.setdefault(rid, {})
+                for channel in channels:
+                    pending.setdefault(channel, "pending")
                 text = f"{chat_sent[rid]}\n\n{event['release']['html_url']}"
                 if _deliver_buffer(channels, pending, text, env["BUFFER_API_KEY"], request, save):
                     failures += 1
-                if pending.keys().isdisjoint(channels):
+                if all(pending[channel] == "done" for channel in channels):
                     done()
             else:
                 done()

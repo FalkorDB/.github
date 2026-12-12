@@ -138,8 +138,8 @@ def queue_buffer(channel: str, text: str, key: str, request: Callable) -> None:
     result = (response.get("data") or {}).get("createPost")
     if errors and result is None:
         codes = {(error.get("extensions") or {}).get("code") for error in errors}
-        if codes <= {"UNAUTHORIZED", "FORBIDDEN", "NOT_FOUND"}:
-            raise BufferRejection("Buffer rejected the request (authorization or resource not found)")
+        if codes <= {"UNAUTHORIZED", "FORBIDDEN", "NOT_FOUND", "RATE_LIMIT_EXCEEDED"}:
+            raise BufferRejection("Buffer rejected the request (authorization, resource, or rate limit)")
     if not errors and result:
         kind = result.get("__typename")
         if kind == "PostActionSuccess" and (result.get("post") or {}).get("id"):

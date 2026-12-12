@@ -55,7 +55,7 @@ class ScanTest(unittest.TestCase):
         with patch("review.draft_post", return_value="New graph import") as draft:
             state, failures = scan(env, {}, NOW, request, checkpoint=checkpoints.append)
             self.assertEqual(failures, 1)
-            self.assertEqual(state["buffer_pending"], {"7": {"first": "pending"}})
+            self.assertEqual(state["buffer_pending"], {"7": {"first": "pending", "second": "done"}})
             first_attempt = next(s for s in checkpoints if s["buffer_pending"].get("7", {}).get("first") == "sending")
             self.assertEqual(first_attempt["buffer_pending"]["7"], {"first": "sending", "second": "pending"})
             self.assertEqual(first_attempt["discord_attempted"], {})
@@ -97,7 +97,7 @@ class ScanTest(unittest.TestCase):
         for rejection in (
             {"data": {"createPost": {"__typename": "SomeNewMutationError"}}},
             *({"data": None, "errors": [{"extensions": {"code": code}}]}
-              for code in ("UNAUTHORIZED", "FORBIDDEN", "NOT_FOUND")),
+              for code in ("UNAUTHORIZED", "FORBIDDEN", "NOT_FOUND", "RATE_LIMIT_EXCEEDED")),
         ):
             with self.subTest(rejection=rejection):
                 checkpoints = []
@@ -111,19 +111,30 @@ class ScanTest(unittest.TestCase):
                 self.assertEqual(failures, 1)  # the second request was interrupted
                 self.assertEqual(resumed.call_args.args[1]["variables"]["input"]["channelId"], "first")
 
+    def test_buffer_retry_includes_new_channels_without_reposting_to_completed_ones(self):
+        page = graphql((7, "2026-12-10T11:50:00Z", False))
+        env = {**BUFFER_ENV, "BUFFER_CHANNEL_IDS": "first,third"}
+        state = {"retry": {"7": NOW.isoformat()}, "chat_sent": {"7": "Import graphs"},
+                 "buffer_pending": {"7": {"first": "done", "second": "pending"}}}
+        request = Mock(side_effect=[page, QUEUED])
+        state, failures = scan(env, state, NOW, request)
+        self.assertEqual(failures, 0)
+        self.assertIn("7", state["seen"])
+        self.assertEqual(request.call_args.args[1]["variables"]["input"]["channelId"], "third")
+
     def test_newly_configured_discord_delivers_saved_draft_before_buffer_retry(self):
         page = graphql((7, "2026-12-10T11:50:00Z", False))
         page["data"]["organization"]["repositories"]["nodes"][0]["releases"]["nodes"][0]["description"] = ""
         env = {**BUFFER_ENV, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL": "https://discord.com/api/webhooks/1/secret"}
         state = {"retry": {"7": NOW.isoformat()}, "chat_sent": {"7": "Import graphs"},
-                 "buffer_pending": {"7": {"second": "pending"}}}
+                 "buffer_pending": {"7": {"first": "done", "second": "pending"}}}
         checkpoints = []
         request = Mock(side_effect=[page, {}, SystemExit])
         with self.assertRaises(SystemExit):
             scan(env, state, NOW, request, checkpoint=checkpoints.append)
         self.assertEqual([c.args[3] for c in request.call_args_list], ["GitHub GraphQL", "Discord", "Buffer"])
         self.assertEqual(checkpoints[-2]["discord_attempted"], {})
-        self.assertEqual(checkpoints[-2]["buffer_pending"]["7"], {"second": "pending"})
+        self.assertEqual(checkpoints[-2]["buffer_pending"]["7"], {"first": "done", "second": "pending"})
         resumed = Mock(side_effect=[page, QUEUED])
         _, failures = scan(env, checkpoints[-2], NOW, resumed)
         self.assertEqual(failures, 0)
