@@ -39,6 +39,12 @@ CREATE_POST = """mutation QueueRelease($input: CreatePostInput!) {
 }"""
 
 
+CHANNEL_SERVICE = """query ReleaseChannel($input: ChannelInput!) {
+  channel(input: $input) { service }
+}"""
+BLUESKY_POST_LIMIT = 300
+
+
 class BufferRejection(RuntimeError):
     """Buffer explicitly declined to queue a post; safe to retry."""
 
@@ -122,14 +128,42 @@ def buffer_channels(env: Mapping[str, str]) -> list[str]:
     return channels
 
 
+def _buffer_post_text(channel: str, text: str, headers: dict, request: Callable) -> str:
+    """Fit long Bluesky announcements while keeping the full release URL."""
+    if len(text) <= BLUESKY_POST_LIMIT:
+        return text
+
+    try:
+        response = request("https://api.buffer.com/", {
+            "query": CHANNEL_SERVICE, "variables": {"input": {"id": channel}},
+        }, headers, "Buffer")
+    except (OSError, http.client.HTTPException, HTTPStatusError, ValueError):
+        # Channel discovery is optional for keys scoped only to posting.
+        return text
+    service = ((response.get("data") or {}).get("channel") or {}).get("service")
+    if service != "bluesky":
+        return text
+
+    body, separator, url = text.rpartition("\n\n")
+    budget = BLUESKY_POST_LIMIT - len(separator) - len(url)
+    if not separator or budget < 2:
+        return text
+    shortened = body[:budget - 1]
+    sentences = list(re.finditer(r"[.!?](?=\s)", shortened))
+    if sentences:
+        return shortened[:sentences[-1].end()] + separator + url
+    return shortened.rsplit(maxsplit=1)[0].rstrip() + "…" + separator + url
+
+
 def queue_buffer(channel: str, text: str, key: str, request: Callable) -> None:
     """Queue one post; only explicit rejections are safe to retry."""
+    headers = {"Authorization": f"Bearer {key.strip()}"}
+    text = _buffer_post_text(channel, text, headers, request)
     payload = {"query": CREATE_POST, "variables": {"input": {
         "channelId": channel, "text": text, "schedulingType": "automatic", "mode": "addToQueue",
     }}}
     try:
-        response = request("https://api.buffer.com/", payload,
-                           {"Authorization": f"Bearer {key.strip()}"}, "Buffer")
+        response = request("https://api.buffer.com/", payload, headers, "Buffer")
     except HTTPStatusError as error:
         if 400 <= error.status < 500 and error.status != 408:
             raise BufferRejection(str(error)) from None
@@ -146,7 +180,7 @@ def queue_buffer(channel: str, text: str, key: str, request: Callable) -> None:
             return
         # Server and legacy proxy errors may occur after the post was created.
         if isinstance(kind, str) and kind.endswith("Error") and kind not in ("UnexpectedError", "RestProxyError"):
-            raise BufferRejection("Buffer rejected the post")
+            raise BufferRejection(f"Buffer rejected the post ({kind})")
     raise RuntimeError("Unconfirmed Buffer response")
 
 
