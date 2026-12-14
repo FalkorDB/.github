@@ -137,8 +137,12 @@ published since the previous run (prereleases included) is reviewed from its not
 A concrete new capability or substantial user-facing improvement gets a short
 social-post draft and the release link in marketing's Google Chat space. Routine
 maintenance, empty notes and releases without a supported feature claim produce no
-message. Discord announcements and Buffer scheduling are independently optional.
-With neither configured, marketing decides what to publish.
+message. For version tags with a nonzero patch component (such as `v1.2.3`),
+the reviewer must identify a genuinely new capability and quote the release notes
+verbatim to support it. Fixes, dependency bumps and improvements to existing
+behavior do not qualify on their own. This applies to Google Chat, Discord and
+Buffer. Discord announcements and Buffer scheduling are independently optional;
+with neither configured, marketing decides what to publish.
 
 Setup, once, on the organization or this repository:
 

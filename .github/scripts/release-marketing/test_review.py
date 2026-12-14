@@ -67,6 +67,45 @@ class ReleaseReviewTest(unittest.TestCase):
         review(self.event, self.env, send, ask=self.model(""))
         send.assert_not_called()
 
+    def test_patch_draft_without_verbatim_feature_evidence_is_not_sent(self):
+        self.event["release"]["body"] = "Bump the default dependency and fix CI hangs. Update workflow examples."
+        env = {**self.env, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL": "https://discord.com/api/webhooks/1/secret"}
+        for tag, evidence in (
+            ("v1.0.2", {}),
+            ("1.0.2-rc.1+build.2", {"feature_quote": ""}),
+            ("v1.0.2", {"feature_quote": "Add a new CI command."}),
+        ):
+            with self.subTest(tag=tag, evidence=evidence):
+                self.event["release"]["tag_name"] = tag
+                send = Mock()
+                ask = Mock(return_value=json.dumps({"post": "CI now runs reliably.", **evidence}))
+                review(self.event, env, send, ask=ask)
+                send.assert_not_called()
+
+    def test_patch_can_announce_a_new_feature_with_evidence(self):
+        feature = "Add CSV graph import from the command line."
+        self.event["release"]["body"] = f"- Fix a logging issue.\n- {feature}"
+        post = "FalkorDB now imports CSV graphs from the command line."
+        for tag in ("v1.0.2", "1.0.2-rc.1+build.2"):
+            with self.subTest(tag=tag):
+                self.event["release"]["tag_name"] = tag
+                send = Mock(return_value={})
+                ask = Mock(return_value=json.dumps({"post": post, "feature_quote": feature}))
+                review(self.event, self.env, send, ask=ask)
+                self.assertIn('"feature_quote"', ask.call_args.args[0].split("Release (JSON):\n")[0])
+                send.assert_called_once()
+                self.assertIn(post, send.call_args.args[1]["text"])
+
+    def test_major_and_minor_releases_can_announce_improvements(self):
+        post = "FalkorDB now handles large CSV imports faster."
+        self.event["release"]["body"] = "Improve import throughput for large CSV files."
+        for tag in ("v1.1.0", "v2.0.0-rc.1"):
+            with self.subTest(tag=tag):
+                self.event["release"]["tag_name"] = tag
+                send = Mock(return_value={})
+                review(self.event, self.env, send, ask=self.model(post))
+                send.assert_called_once()
+
     def test_feature_is_announced_on_discord_after_chat_without_mentions(self):
         env = {**self.env, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL": "https://discord.com/api/webhooks/1/secret"}
         send = Mock(return_value={})
