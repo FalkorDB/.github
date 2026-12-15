@@ -141,12 +141,13 @@ message. For version tags with a nonzero patch component (such as `v1.2.3`),
 the reviewer must identify a genuinely new capability and quote a complete
 release-note line verbatim. It can be a list item under the **New features**
 heading produced by the release-notes workflow, or a `feat:` or `feat(scope):`
-line with or without a Markdown list marker. Entries mentioning fixes,
-dependencies, updates, improvements, reliability, performance or documentation
-are skipped. This conservative check can also skip feature entries containing
-those terms. This applies to Google Chat, Discord and Buffer. Discord announcements
-and Buffer scheduling are independently optional; with neither configured,
-marketing decides what to publish.
+line with or without a Markdown list marker. The gate rejects maintenance
+wording such as fixes, dependency bumps, reliability or performance improvements,
+documentation, refactors, and changes to existing defaults or configuration.
+This conservative check can also skip feature entries containing those terms.
+This applies to Google Chat, Discord and Buffer. Discord announcements and Buffer
+scheduling are independently optional; with neither configured, marketing
+decides what to publish.
 
 Setup, once, on the organization or this repository:
 

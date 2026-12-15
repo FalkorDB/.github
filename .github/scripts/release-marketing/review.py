@@ -42,7 +42,7 @@ Reply with only a JSON object: {response}."""
 PATCH_TAG = re.compile(
     r"[vV]?(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.[1-9][0-9]*"
     r"(?:-[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?")
-PATCH_FEATURE = re.compile(r"feat(?:\([^)]+\))?!?:\s+\S", re.IGNORECASE)
+PATCH_FEATURE = re.compile(r"feat(?:\([^)]+\))?!?:\s+(?=\S)", re.IGNORECASE)
 MARKDOWN_LIST_MARKER = re.compile(r"^(?:[-+*]|[0-9]{1,9}[.)])[ \t]+")
 MARKDOWN_HEADING = re.compile(r"^#{1,6}(?:[ \t]+|$)")
 MARKDOWN_FENCE = re.compile(r"^(`{3,}|~{3,})(.*)$")
@@ -52,7 +52,12 @@ PATCH_MAINTENANCE = re.compile(
     r"bump(?:s|ed|ing)?|reliab(?:le|ly|ility)|stabilit(?:y|ies)|"
     r"improv(?:e|es|ed|ing|ement|ements)|updat(?:e|es|ed|ing)|"
     r"upgrad(?:e|es|ed|ing)|optimiz(?:e|es|ed|ing|ation)|"
-    r"performance|faster|speed|docs?|documentation)\b", re.IGNORECASE)
+    r"performance|faster|speed|docs?|documentation|refactor(?:s|ed|ing)?|"
+    r"code cleanup|internal (?:changes?|maintenance)|now defaults? to)\b", re.IGNORECASE)
+PATCH_CONFIG_CHANGE = re.compile(
+    r"(?:\*\*)?(?:chang(?:e|es|ed|ing)|adjust(?:s|ed|ing)?|preserv(?:e|es|ed|ing)|"
+    r"set(?:s|ting)?|tweak(?:s|ed|ing)?)\b[^.!?]*\b(?:defaults?|config(?:uration)?s?|settings?)\b",
+    re.IGNORECASE)
 # Keeps the prompt (one command-line argument) well under Linux's 128 KiB limit.
 MAX_NOTES = 20_000
 MAX_PROMPT_BYTES = 100_000
@@ -244,8 +249,10 @@ def _is_patch_feature_quote(quote: str, notes: str) -> bool:
             in_features = FEATURE_HEADING.fullmatch(line) is not None
         elif line == quote:
             item = MARKDOWN_LIST_MARKER.sub("", line, count=1)
-            if PATCH_FEATURE.match(item) or (in_features and item != line):
-                return True
+            label = PATCH_FEATURE.match(item)
+            if label or (in_features and item != line):
+                feature = item[label.end():] if label else item
+                return PATCH_CONFIG_CHANGE.match(feature) is None
     return False
 
 

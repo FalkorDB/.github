@@ -106,6 +106,7 @@ class ReleaseReviewTest(unittest.TestCase):
             ("", "+ feat: Add CSV graph import."),
             ("", "1. feat: Add CSV graph import."),
             ("", "2) feat: Add CSV graph import."),
+            ("", "feat: Add a CSV import command with a flag to change the default delimiter."),
         ):
             with self.subTest(line=line):
                 self.event["release"]["body"] = f"{heading}{line}"
@@ -127,9 +128,14 @@ class ReleaseReviewTest(unittest.TestCase):
             ("- feat: Make CI run reliably.", "- feat: Make CI run reliably."),
             ("- feat: Improve import throughput.", "- feat: Improve import throughput."),
             ("- feat: Update workflow examples.", "- feat: Update workflow examples."),
+            ("- feat: Change the default timeout.", "- feat: Change the default timeout."),
+            ("- feat: Preserve existing configuration.", "- feat: Preserve existing configuration."),
+            ("- feat: Refactor the parser.", "- feat: Refactor the parser."),
             ("- feat: Add CSV import and fix CI hangs.", "- feat: Add CSV import"),
             ("- Fix CI hangs.\n- feat: Add CSV import.", "feat: Add CSV import."),
             ("### \u2728 New features\n- Make CI run reliably.", "- Make CI run reliably."),
+            ("### \u2728 New features\n- The timeout now defaults to 60 seconds.",
+             "- The timeout now defaults to 60 seconds."),
             ("### \u2728 New features\n- Add a CLI.\n### Bug fixes\n- Add CSV import.", "- Add CSV import."),
             ("```md\n### \u2728 New features\n- Add CSV import.\n```", "- Add CSV import."),
         ):
