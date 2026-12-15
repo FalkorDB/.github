@@ -67,6 +67,121 @@ class ReleaseReviewTest(unittest.TestCase):
         review(self.event, self.env, send, ask=self.model(""))
         send.assert_not_called()
 
+    def test_patch_draft_without_verbatim_feature_evidence_is_not_sent(self):
+        self.event["release"]["body"] = "Bump the default dependency and fix CI hangs. Update workflow examples."
+        env = {**self.env, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL": "https://discord.com/api/webhooks/1/secret"}
+        for tag, evidence in (
+            ("v1.0.2", {}),
+            ("1.0.2-rc.1+build.2", {"feature_quote": ""}),
+            ("v1.0.2", {"feature_quote": "Add a new CI command."}),
+        ):
+            with self.subTest(tag=tag, evidence=evidence):
+                self.event["release"]["tag_name"] = tag
+                send = Mock()
+                ask = Mock(return_value=json.dumps({"post": "CI now runs reliably.", **evidence}))
+                review(self.event, env, send, ask=ask)
+                send.assert_not_called()
+
+    def test_patch_can_announce_a_new_feature_with_evidence(self):
+        feature = "- feat(import): Add CSV graph import from the command line."
+        self.event["release"]["body"] = f"- Fix a logging issue.\n{feature}"
+        post = "FalkorDB now imports CSV graphs from the command line."
+        for tag in ("v1.0.2", "1.0.2-rc.1+build.2"):
+            with self.subTest(tag=tag):
+                self.event["release"]["tag_name"] = tag
+                send = Mock(return_value={})
+                ask = Mock(return_value=json.dumps({"post": post, "feature_quote": feature}))
+                review(self.event, self.env, send, ask=ask)
+                self.assertIn('"feature_quote"', ask.call_args.args[0].split("Release (JSON):\n")[0])
+                send.assert_called_once()
+                self.assertIn(post, send.call_args.args[1]["text"])
+
+    def test_patch_accepts_generated_feature_bullets_and_common_list_markers(self):
+        self.event["release"]["tag_name"] = "v1.0.2"
+        post = "FalkorDB now imports CSV graphs."
+        for heading, line in (
+            ("### \u2728 New features\n",
+             "- Add CSV graph import. ([#42](https://github.com/FalkorDB/example/pull/42))"),
+            ("### New features ###\n", "- **CSV import**: Load graphs from CSV files."),
+            ("### New features\n",
+             "- **CSV import** \u2014 Add a CLI flag to change the default delimiter."),
+            ("", "+ feat: Add CSV graph import."),
+            ("", "1. feat: Add CSV graph import."),
+            ("", "2) feat: Add CSV graph import."),
+            ("", "feat: Add a CSV import command with a flag to change the default delimiter."),
+        ):
+            with self.subTest(line=line):
+                self.event["release"]["body"] = f"{heading}{line}"
+                send = Mock()
+                ask = Mock(return_value=json.dumps({"post": post, "feature_quote": line}))
+                review(self.event, self.env, send, ask=ask)
+                send.assert_called_once()
+
+    def test_patch_ignores_list_contained_fences_without_hiding_later_features(self):
+        self.event["release"]["tag_name"] = "v1.0.2"
+        example = "feat: Add CSV graph import."
+        feature = "- Add CSV graph export."
+        post = "FalkorDB adds CSV tools."
+        for marker in ("- ", "1. "):
+            indent = " " * len(marker)
+            for fence in ("```", "~~~"):
+                self.event["release"]["body"] = (
+                    f"{marker}{fence}md\n{indent}{example}\n{indent}{fence}\n\n"
+                    f"### \u2728 New features\n{feature}")
+                for quote, expected in ((example, 0), (feature, 1)):
+                    with self.subTest(marker=marker, fence=fence, quote=quote):
+                        send = Mock()
+                        ask = Mock(return_value=json.dumps({"post": post, "feature_quote": quote}))
+                        review(self.event, self.env, send, ask=ask)
+                        self.assertEqual(send.call_count, expected)
+
+    def test_patch_rejects_maintenance_and_partial_feature_lines(self):
+        self.event["release"]["tag_name"] = "v1.0.2"
+        env = {**self.env, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL": "https://discord.com/api/webhooks/1/secret"}
+        for line, quote in (
+            ("Fix CI hangs.", "Fix CI hangs."),
+            ("Bump dependencies.", "Bump dependencies."),
+            ("Improve CI reliability.", "Improve CI reliability."),
+            ("- feat: Fix CI hangs.", "- feat: Fix CI hangs."),
+            ("- feat: Bump dependencies.", "- feat: Bump dependencies."),
+            ("- feat: Improve CI reliability.", "- feat: Improve CI reliability."),
+            ("- feat: Make CI run reliably.", "- feat: Make CI run reliably."),
+            ("- feat: Improve import throughput.", "- feat: Improve import throughput."),
+            ("- feat: Update workflow examples.", "- feat: Update workflow examples."),
+            ("- feat: Change the default timeout.", "- feat: Change the default timeout."),
+            ("- feat: Preserve existing configuration.", "- feat: Preserve existing configuration."),
+            ("- feat: Refactor the parser.", "- feat: Refactor the parser."),
+            ("- feat: Add CSV import and fix CI hangs.", "- feat: Add CSV import"),
+            ("- Fix CI hangs.\n- feat: Add CSV import.", "feat: Add CSV import."),
+            ("### \u2728 New features\n- Make CI run reliably.", "- Make CI run reliably."),
+            ("### \u2728 New features\n- The timeout now defaults to 60 seconds.",
+             "- The timeout now defaults to 60 seconds."),
+            ("### New features\n- **Timeout**: Change the default timeout.",
+             "- **Timeout**: Change the default timeout."),
+            ("### New features\n- **Timeout** \u2014 Change the default timeout.",
+             "- **Timeout** \u2014 Change the default timeout."),
+            ("### New features\n- **Timeout:** Change the default timeout.",
+             "- **Timeout:** Change the default timeout."),
+            ("### \u2728 New features\n- Add a CLI.\n### Bug fixes\n- Add CSV import.", "- Add CSV import."),
+            ("```md\n### \u2728 New features\n- Add CSV import.\n```", "- Add CSV import."),
+        ):
+            with self.subTest(line=line, quote=quote):
+                self.event["release"]["body"] = line
+                send = Mock()
+                ask = Mock(return_value=json.dumps({"post": "CI now runs reliably.", "feature_quote": quote}))
+                review(self.event, env, send, ask=ask)
+                send.assert_not_called()
+
+    def test_major_and_minor_releases_can_announce_improvements(self):
+        post = "FalkorDB now handles large CSV imports faster."
+        self.event["release"]["body"] = "Improve import throughput for large CSV files."
+        for tag in ("v1.1.0", "v2.0.0-rc.1"):
+            with self.subTest(tag=tag):
+                self.event["release"]["tag_name"] = tag
+                send = Mock(return_value={})
+                review(self.event, self.env, send, ask=self.model(post))
+                send.assert_called_once()
+
     def test_feature_is_announced_on_discord_after_chat_without_mentions(self):
         env = {**self.env, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL": "https://discord.com/api/webhooks/1/secret"}
         send = Mock(return_value={})
