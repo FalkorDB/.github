@@ -96,6 +96,24 @@ class ReleaseReviewTest(unittest.TestCase):
                 send.assert_called_once()
                 self.assertIn(post, send.call_args.args[1]["text"])
 
+    def test_patch_accepts_generated_feature_bullets_and_common_list_markers(self):
+        self.event["release"]["tag_name"] = "v1.0.2"
+        post = "FalkorDB now imports CSV graphs."
+        for heading, line in (
+            ("### \u2728 New features\n",
+             "- Add CSV graph import. ([#42](https://github.com/FalkorDB/example/pull/42))"),
+            ("### New features ###\n", "- **CSV import**: Load graphs from CSV files."),
+            ("", "+ feat: Add CSV graph import."),
+            ("", "1. feat: Add CSV graph import."),
+            ("", "2) feat: Add CSV graph import."),
+        ):
+            with self.subTest(line=line):
+                self.event["release"]["body"] = f"{heading}{line}"
+                send = Mock()
+                ask = Mock(return_value=json.dumps({"post": post, "feature_quote": line}))
+                review(self.event, self.env, send, ask=ask)
+                send.assert_called_once()
+
     def test_patch_rejects_maintenance_and_partial_feature_lines(self):
         self.event["release"]["tag_name"] = "v1.0.2"
         env = {**self.env, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL": "https://discord.com/api/webhooks/1/secret"}
@@ -106,10 +124,14 @@ class ReleaseReviewTest(unittest.TestCase):
             ("- feat: Fix CI hangs.", "- feat: Fix CI hangs."),
             ("- feat: Bump dependencies.", "- feat: Bump dependencies."),
             ("- feat: Improve CI reliability.", "- feat: Improve CI reliability."),
+            ("- feat: Make CI run reliably.", "- feat: Make CI run reliably."),
             ("- feat: Improve import throughput.", "- feat: Improve import throughput."),
             ("- feat: Update workflow examples.", "- feat: Update workflow examples."),
             ("- feat: Add CSV import and fix CI hangs.", "- feat: Add CSV import"),
             ("- Fix CI hangs.\n- feat: Add CSV import.", "feat: Add CSV import."),
+            ("### \u2728 New features\n- Make CI run reliably.", "- Make CI run reliably."),
+            ("### \u2728 New features\n- Add a CLI.\n### Bug fixes\n- Add CSV import.", "- Add CSV import."),
+            ("```md\n### \u2728 New features\n- Add CSV import.\n```", "- Add CSV import."),
         ):
             with self.subTest(line=line, quote=quote):
                 self.event["release"]["body"] = line

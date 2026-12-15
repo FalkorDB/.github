@@ -138,14 +138,15 @@ A concrete new capability or substantial user-facing improvement gets a short
 social-post draft and the release link in marketing's Google Chat space. Routine
 maintenance, empty notes and releases without a supported feature claim produce no
 message. For version tags with a nonzero patch component (such as `v1.2.3`),
-the reviewer must identify a genuinely new capability and quote the release notes
-verbatim to support it. The quote must be a complete `feat:` or `feat(scope):`
-release-note line (optionally a Markdown list item); entries mentioning fixes,
+the reviewer must identify a genuinely new capability and quote a complete
+release-note line verbatim. It can be a list item under the **New features**
+heading produced by the release-notes workflow, or a `feat:` or `feat(scope):`
+line with or without a Markdown list marker. Entries mentioning fixes,
 dependencies, updates, improvements, reliability, performance or documentation
 are skipped. This conservative check can also skip feature entries containing
 those terms. This applies to Google Chat, Discord and Buffer. Discord announcements
-and Buffer scheduling are independently optional;
-with neither configured, marketing decides what to publish.
+and Buffer scheduling are independently optional; with neither configured,
+marketing decides what to publish.
 
 Setup, once, on the organization or this repository:
 
