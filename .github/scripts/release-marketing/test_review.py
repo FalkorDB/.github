@@ -103,6 +103,8 @@ class ReleaseReviewTest(unittest.TestCase):
             ("### \u2728 New features\n",
              "- Add CSV graph import. ([#42](https://github.com/FalkorDB/example/pull/42))"),
             ("### New features ###\n", "- **CSV import**: Load graphs from CSV files."),
+            ("### New features\n",
+             "- **CSV import** \u2014 Add a CLI flag to change the default delimiter."),
             ("", "+ feat: Add CSV graph import."),
             ("", "1. feat: Add CSV graph import."),
             ("", "2) feat: Add CSV graph import."),
@@ -114,6 +116,24 @@ class ReleaseReviewTest(unittest.TestCase):
                 ask = Mock(return_value=json.dumps({"post": post, "feature_quote": line}))
                 review(self.event, self.env, send, ask=ask)
                 send.assert_called_once()
+
+    def test_patch_ignores_list_contained_fences_without_hiding_later_features(self):
+        self.event["release"]["tag_name"] = "v1.0.2"
+        example = "feat: Add CSV graph import."
+        feature = "- Add CSV graph export."
+        post = "FalkorDB adds CSV tools."
+        for marker in ("- ", "1. "):
+            indent = " " * len(marker)
+            for fence in ("```", "~~~"):
+                self.event["release"]["body"] = (
+                    f"{marker}{fence}md\n{indent}{example}\n{indent}{fence}\n\n"
+                    f"### \u2728 New features\n{feature}")
+                for quote, expected in ((example, 0), (feature, 1)):
+                    with self.subTest(marker=marker, fence=fence, quote=quote):
+                        send = Mock()
+                        ask = Mock(return_value=json.dumps({"post": post, "feature_quote": quote}))
+                        review(self.event, self.env, send, ask=ask)
+                        self.assertEqual(send.call_count, expected)
 
     def test_patch_rejects_maintenance_and_partial_feature_lines(self):
         self.event["release"]["tag_name"] = "v1.0.2"
@@ -136,6 +156,12 @@ class ReleaseReviewTest(unittest.TestCase):
             ("### \u2728 New features\n- Make CI run reliably.", "- Make CI run reliably."),
             ("### \u2728 New features\n- The timeout now defaults to 60 seconds.",
              "- The timeout now defaults to 60 seconds."),
+            ("### New features\n- **Timeout**: Change the default timeout.",
+             "- **Timeout**: Change the default timeout."),
+            ("### New features\n- **Timeout** \u2014 Change the default timeout.",
+             "- **Timeout** \u2014 Change the default timeout."),
+            ("### New features\n- **Timeout:** Change the default timeout.",
+             "- **Timeout:** Change the default timeout."),
             ("### \u2728 New features\n- Add a CLI.\n### Bug fixes\n- Add CSV import.", "- Add CSV import."),
             ("```md\n### \u2728 New features\n- Add CSV import.\n```", "- Add CSV import."),
         ):

@@ -55,6 +55,7 @@ PATCH_MAINTENANCE = re.compile(
     r"performance|faster|speed|docs?|documentation|refactor(?:s|ed|ing)?|"
     r"code cleanup|internal (?:changes?|maintenance)|now defaults? to)\b", re.IGNORECASE)
 PATCH_CONFIG_CHANGE = re.compile(
+    r"(?:\*\*(?:[^*]+[:\u2013\u2014-]\*\*[ \t]+|[^*]+\*\*[ \t]*[:\u2013\u2014-][ \t]*))?"
     r"(?:\*\*)?(?:chang(?:e|es|ed|ing)|adjust(?:s|ed|ing)?|preserv(?:e|es|ed|ing)|"
     r"set(?:s|ting)?|tweak(?:s|ed|ing)?)\b[^.!?]*\b(?:defaults?|config(?:uration)?s?|settings?)\b",
     re.IGNORECASE)
@@ -236,7 +237,9 @@ def _is_patch_feature_quote(quote: str, notes: str) -> bool:
     fence = ""
     for raw_line in notes.splitlines():
         line = raw_line.strip()
-        if match := MARKDOWN_FENCE.match(line):
+        item = MARKDOWN_LIST_MARKER.sub("", line, count=1)
+        # A list marker can introduce a fence, but not close one from inside the code.
+        if match := MARKDOWN_FENCE.match(line if fence else item):
             marker, suffix = match.groups()
             if not fence:
                 fence = marker
@@ -248,7 +251,6 @@ def _is_patch_feature_quote(quote: str, notes: str) -> bool:
         if MARKDOWN_HEADING.match(line):
             in_features = FEATURE_HEADING.fullmatch(line) is not None
         elif line == quote:
-            item = MARKDOWN_LIST_MARKER.sub("", line, count=1)
             label = PATCH_FEATURE.match(item)
             if label or (in_features and item != line):
                 feature = item[label.end():] if label else item
