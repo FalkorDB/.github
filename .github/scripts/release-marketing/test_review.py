@@ -83,8 +83,8 @@ class ReleaseReviewTest(unittest.TestCase):
                 send.assert_not_called()
 
     def test_patch_can_announce_a_new_feature_with_evidence(self):
-        feature = "Add CSV graph import from the command line."
-        self.event["release"]["body"] = f"- Fix a logging issue.\n- {feature}"
+        feature = "- feat(import): Add CSV graph import from the command line."
+        self.event["release"]["body"] = f"- Fix a logging issue.\n{feature}"
         post = "FalkorDB now imports CSV graphs from the command line."
         for tag in ("v1.0.2", "1.0.2-rc.1+build.2"):
             with self.subTest(tag=tag):
@@ -95,6 +95,28 @@ class ReleaseReviewTest(unittest.TestCase):
                 self.assertIn('"feature_quote"', ask.call_args.args[0].split("Release (JSON):\n")[0])
                 send.assert_called_once()
                 self.assertIn(post, send.call_args.args[1]["text"])
+
+    def test_patch_rejects_maintenance_and_partial_feature_lines(self):
+        self.event["release"]["tag_name"] = "v1.0.2"
+        env = {**self.env, "DISCORD_ANNOUNCEMENTS_WEBHOOK_URL": "https://discord.com/api/webhooks/1/secret"}
+        for line, quote in (
+            ("Fix CI hangs.", "Fix CI hangs."),
+            ("Bump dependencies.", "Bump dependencies."),
+            ("Improve CI reliability.", "Improve CI reliability."),
+            ("- feat: Fix CI hangs.", "- feat: Fix CI hangs."),
+            ("- feat: Bump dependencies.", "- feat: Bump dependencies."),
+            ("- feat: Improve CI reliability.", "- feat: Improve CI reliability."),
+            ("- feat: Improve import throughput.", "- feat: Improve import throughput."),
+            ("- feat: Update workflow examples.", "- feat: Update workflow examples."),
+            ("- feat: Add CSV import and fix CI hangs.", "- feat: Add CSV import"),
+            ("- Fix CI hangs.\n- feat: Add CSV import.", "feat: Add CSV import."),
+        ):
+            with self.subTest(line=line, quote=quote):
+                self.event["release"]["body"] = line
+                send = Mock()
+                ask = Mock(return_value=json.dumps({"post": "CI now runs reliably.", "feature_quote": quote}))
+                review(self.event, env, send, ask=ask)
+                send.assert_not_called()
 
     def test_major_and_minor_releases_can_announce_improvements(self):
         post = "FalkorDB now handles large CSV imports faster."
