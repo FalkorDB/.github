@@ -75,8 +75,7 @@ report-scheduled-failure:
 ### `release-notes`
 
 GitHub's auto-generated release notes list PR titles, most of which mean little to
-users. When a release is published, this workflow rewrites them with an Azure OpenAI
-model:
+users. When a release is published, this workflow rewrites them with Copilot CLI:
 
 - It drops changes users don't notice, such as dependency bumps, CI and refactors.
 - It writes one plain sentence per remaining change, under features, improvements,
@@ -98,6 +97,7 @@ jobs:
       contents: write       # edit the release
       pull-requests: read   # read the PRs it lists
       id-token: write       # find this workflow's commit, to run its scripts
+      copilot-requests: write # run Copilot CLI
     uses: FalkorDB/.github/.github/workflows/release-notes.yml@main
     with:
       product: FalkorDB Python client
@@ -105,8 +105,6 @@ jobs:
       tag: ${{ inputs.tag }}
       from-tag: ${{ inputs.from_tag }}
       dry-run: ${{ inputs.dry_run || false }}
-    secrets:
-      AZURE_OPENAI_API_KEY: ${{ secrets.AZURE_OPENAI_API_KEY }}
 ```
 
 | Name | Kind | Required | Description |
@@ -117,9 +115,10 @@ jobs:
 | `tag` | input | no | Release tag to rewrite, or the newest one of a range. Empty on a release event. |
 | `from-tag` | input | no | Oldest tag of a range; every published release from it through `tag` is rewritten. |
 | `dry-run` | input | no | Print the new notes without updating the release. |
-| `AZURE_OPENAI_API_KEY` | secret | yes | Key for the Azure OpenAI resource. |
-| `AZURE_OPENAI_ENDPOINT` | variable | yes | The resource URL, e.g. `https://my-resource.openai.azure.com`. Set on the organization or the calling repository. |
-| `AZURE_OPENAI_DEPLOYMENT` | variable | no | The model deployment name. Defaults to `gpt-6-luna`. |
+| `RELEASE_NOTES_COPILOT_MODEL` | variable | no | Copilot model to use; defaults to the Copilot CLI default. Set on the organization or the calling repository. |
+
+Enable **Allow use of Copilot CLI billed to the organization** in the
+organization's Copilot policies. The caller must grant `copilot-requests: write`.
 
 A leftover `## Download` section between `<!-- release-downloads:start -->` and
 `<!-- release-downloads:end -->` lines, from FalkorDB Browser's older notes, is never shown
