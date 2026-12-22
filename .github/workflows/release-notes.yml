@@ -1,7 +1,7 @@
 # Shared release-notes polisher for FalkorDB projects.
 #
-# Rewrites a release's auto-generated notes into user-facing ones with an Azure
-# OpenAI model (see .github/scripts/release-notes/polish-release-notes.mjs),
+# Rewrites a release's auto-generated notes into user-facing ones with Copilot
+# CLI (see .github/scripts/release-notes/polish-release-notes.mjs),
 # keeping GitHub's originals collapsed underneath. Reruns start again from those
 # originals, so running it twice never rewrites the rewrite.
 #
@@ -32,6 +32,7 @@
 #         contents: write       # edit the release
 #         pull-requests: read   # read the PRs it lists
 #         id-token: write       # find this workflow's commit, to run its scripts
+#         copilot-requests: write # run Copilot CLI
 #       uses: FalkorDB/.github/.github/workflows/release-notes.yml@main
 #       with:
 #         product: FalkorDB Python client
@@ -39,15 +40,12 @@
 #         tag: ${{ inputs.tag }}
 #         from-tag: ${{ inputs.from_tag }}
 #         dry-run: ${{ inputs.dry_run || false }}
-#       secrets:
-#         AZURE_OPENAI_API_KEY: ${{ secrets.AZURE_OPENAI_API_KEY }}
 #
-# It also needs the AZURE_OPENAI_ENDPOINT variable, and optionally
-# AZURE_OPENAI_DEPLOYMENT (defaults to gpt-6-luna), set on the organization or
-# the calling repository; the secret likewise.
+# Enable organization-billed Copilot CLI in the organization's Copilot policy.
+# Optionally set RELEASE_NOTES_COPILOT_MODEL on the organization or caller.
 #
 # Following @main means a change merged here reaches every caller on its next
-# run, with the caller's secret and a release-write token, so changes here go
+# run, with the caller's release-write token, so changes here go
 # through a reviewed pull request. A full commit SHA works too, for a caller
 # that wants to take changes on its own schedule: the scripts are checked out
 # at whichever commit the caller's ref resolves to.
@@ -98,9 +96,10 @@ on:
         type: boolean
         default: false
     secrets:
+      # Temporary compatibility for callers still passing the old secret.
+      # It is never used; remove this declaration once all callers migrate.
       AZURE_OPENAI_API_KEY:
-        description: Key for the Azure OpenAI resource at AZURE_OPENAI_ENDPOINT.
-        required: true
+        required: false
 
 permissions:
   contents: read
@@ -158,7 +157,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       # One release failing must not stop the rest; a few at a time keeps
-      # within the model deployment's rate limit.
+      # within the Copilot service's rate limit.
       fail-fast: false
       max-parallel: 3
       matrix:
@@ -174,6 +173,7 @@ jobs:
       contents: write
       pull-requests: read
       id-token: write
+      copilot-requests: write
     steps:
       # A called workflow is told nothing about its own ref: the github context
       # is the caller's. The run's OIDC token names the commit this file was
@@ -195,28 +195,29 @@ jobs:
           repository: ${{ steps.self.outputs.repository }}
           ref: ${{ steps.self.outputs.sha }}
           persist-credentials: false
-          sparse-checkout: .github/scripts/release-notes
+          sparse-checkout: |
+            .github/scripts/release-notes
+            .github/scripts/release-marketing
           path: release-notes
 
       # Installed outside the checkout, from the committed lockfile and without
       # install scripts, so the dependency tree can't change unreviewed in a job
       # that holds a release-write token.
-      - name: Install OpenAI SDK
+      - name: Install Copilot CLI
         run: |
-          cp release-notes/.github/scripts/release-notes/{polish-release-notes.mjs,package.json,package-lock.json} "$RUNNER_TEMP/"
-          cd "$RUNNER_TEMP"
-          npm ci --ignore-scripts --no-audit --no-fund
+          mkdir -p "$RUNNER_TEMP/release-notes-copilot"
+          cp release-notes/.github/scripts/release-marketing/package*.json "$RUNNER_TEMP/release-notes-copilot/"
+          npm ci --prefix "$RUNNER_TEMP/release-notes-copilot" --ignore-scripts --no-audit --no-fund
+          echo "$RUNNER_TEMP/release-notes-copilot/node_modules/.bin" >> "$GITHUB_PATH"
 
       - name: Rewrite release notes
         env:
           GH_TOKEN: ${{ github.token }}
-          AZURE_OPENAI_API_KEY: ${{ secrets.AZURE_OPENAI_API_KEY }}
-          # Organization or repository variables (Settings → Secrets and variables → Actions → Variables).
-          AZURE_OPENAI_ENDPOINT: ${{ vars.AZURE_OPENAI_ENDPOINT }}
-          AZURE_OPENAI_DEPLOYMENT: ${{ vars.AZURE_OPENAI_DEPLOYMENT }}
+          GITHUB_TOKEN: ${{ github.token }}
+          COPILOT_MODEL: ${{ vars.RELEASE_NOTES_COPILOT_MODEL }}
           PRODUCT: ${{ inputs.product }}
           PRODUCT_DESCRIPTION: ${{ inputs.product-description }}
           WHATS_NEW: ${{ inputs.whats-new }}
           RELEASE_TAG: ${{ matrix.tag }}
           DRY_RUN: ${{ inputs.dry-run }}
-        run: node "$RUNNER_TEMP/polish-release-notes.mjs"
+        run: node release-notes/.github/scripts/release-notes/polish-release-notes.mjs
