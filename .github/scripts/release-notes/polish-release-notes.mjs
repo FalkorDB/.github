@@ -16,6 +16,7 @@ const whatsNew = process.env.WHATS_NEW === "true";
 const dryRun = process.env.DRY_RUN === "true";
 const MARKER = "<!-- polished-release-notes -->";
 const SUMMARY = "<summary>Original generated notes</summary>";
+const COMPLETION_MARKER = "__RELEASE_NOTES_COMPLETE__";
 // FalkorDB Browser's notes used to carry a "## Download" section between these
 // markers, repeating the release's assets. Notes written back then may still
 // have it, so it is cut out: the model never sees it and it isn't kept.
@@ -95,8 +96,12 @@ const viewPr = (number) => {
 };
 
 const found = prNumbers.map(viewPr).filter(Boolean);
-const maxDescriptionLength = Math.min(MAX_DESCRIPTION, Math.floor(MAX_DESCRIPTIONS / Math.max(found.length, 1)));
-const formatPrs = (descriptionLength) => found.map((pr) => {
+const descriptionLength = Math.min(MAX_DESCRIPTION, Math.floor(MAX_DESCRIPTIONS / Math.max(found.length, 1)));
+const truncatedDescriptions = found.filter((pr) => quote(pr.body).length > descriptionLength).length;
+if (truncatedDescriptions) {
+  console.warn(`Truncated ${truncatedDescriptions} PR descriptions to ${descriptionLength} characters each.`);
+}
+const formatPrs = () => found.map((pr) => {
   return [
     // A deleted account leaves the author null; GitHub shows it as "ghost".
     `<pr number="${pr.number}" author="${quote(pr.author?.login ?? "ghost").replace(/"/g, "")}" labels="${quote(pr.labels.map((l) => l.name).join(",")).replace(/"/g, "")}">`,
@@ -125,29 +130,16 @@ You get GitHub's auto-generated notes for a release and the description of each 
 - Keep the "New Contributors" section if present, and the "**Full Changelog**" line exactly as given.
 - If nothing user-facing remains, write a single line saying this release contains maintenance updates only, followed by the Full Changelog line.${whatsNew ? whatsNewRules : ""}
 
-Output only the Markdown for the release body. No title, no preamble.`;
+Output only the Markdown for the release body. No title, no preamble.
+After the complete release body, put ${COMPLETION_MARKER} on its own final line.`;
 
-const buildPrompt = (length) => `${system}\n\nRelease ${tag}\n\n<generated_notes>\n${quote(generated)}\n</generated_notes>\n\n<pull_requests>\n${formatPrs(length).join("\n\n")}\n</pull_requests>`;
-// Leave room under Linux's per-argument limit, sharing the remaining bytes among PRs.
-let low = 0;
-let high = maxDescriptionLength;
-let prompt;
-while (low <= high) {
-  const length = Math.floor((low + high) / 2);
-  const candidate = buildPrompt(length);
-  if (Buffer.byteLength(candidate, "utf8") <= 100_000) {
-    prompt = candidate;
-    low = length + 1;
-  } else {
-    high = length - 1;
-  }
-}
-if (prompt === undefined) {
+const prompt = `${system}\n\nRelease ${tag}\n\n<generated_notes>\n${quote(generated)}\n</generated_notes>\n\n<pull_requests>\n${formatPrs().join("\n\n")}\n</pull_requests>`;
+if (Buffer.byteLength(prompt, "utf8") > 1_000_000) {
   console.error("Copilot prompt is too large; leaving the release notes unchanged.");
   process.exit(1);
 }
 
-const args = ["-p", prompt, "-s", "--available-tools=", "--no-custom-instructions",
+const args = ["-s", "--available-tools=", "--no-custom-instructions",
   "--disable-builtin-mcps", "--no-ask-user", "--no-auto-update"];
 if (process.env.COPILOT_MODEL) args.push("--model", process.env.COPILOT_MODEL);
 const env = Object.fromEntries(
@@ -155,7 +147,7 @@ const env = Object.fromEntries(
 );
 let response;
 try {
-  response = execFileSync("copilot", args, { encoding: "utf8", env, timeout: 300_000, maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
+  response = execFileSync("copilot", args, { input: prompt, encoding: "utf8", env, timeout: 300_000, maxBuffer: 64 * 1024 * 1024, stdio: ["pipe", "pipe", "pipe"] });
 } catch (error) {
   const reason = error.code === "ETIMEDOUT" ? "timed out" :
     error.status === null ? `could not start (${error.code ?? "unknown error"})` : `exited with status ${error.status}`;
@@ -169,7 +161,12 @@ try {
 // model's output must not contain it.
 // Nor a Download section, should the model reproduce one: a whole section
 // first, then any stray marker.
-const polished = stripDownloads(response.replaceAll(SUMMARY, "")).replaceAll(START, "").replaceAll(END, "").trim();
+const lines = normalize(response).trim().split("\n");
+if (lines.pop() !== COMPLETION_MARKER) {
+  console.error("Model response is missing its completion marker; leaving the release notes unchanged.");
+  process.exit(1);
+}
+const polished = stripDownloads(lines.join("\n").replaceAll(SUMMARY, "")).replaceAll(START, "").replaceAll(END, "").trim();
 if (!polished) {
   console.error("Model returned no text; leaving the release notes unchanged.");
   process.exit(1);

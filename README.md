@@ -125,6 +125,13 @@ A leftover `## Download` section between `<!-- release-downloads:start -->` and
 to the model and is dropped.
 
 Before relying on it, run it by hand with **dry-run** on to check the output.
+The polisher rejects responses missing a final completion marker; this catches
+some incomplete responses but does not prove that the generated notes are
+complete or correct. PR descriptions are capped and truncation is logged.
+
+Release notes and release marketing share the pinned Copilot CLI dependency in
+`.github/scripts/release-marketing/package-lock.json`; changing it affects both
+workflows.
 
 ### `release-marketing`
 

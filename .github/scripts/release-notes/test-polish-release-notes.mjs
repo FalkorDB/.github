@@ -8,12 +8,13 @@ import { fileURLToPath } from "node:url";
 
 const script = fileURLToPath(new URL("./polish-release-notes.mjs", import.meta.url));
 
-function runPolisher(t, { original = "A useful change", output = "### Improvements\n- Better results", dryRun = false, fail = false, prs = {}, model } = {}) {
+function runPolisher(t, { original = "A useful change", output = "### Improvements\n- Better results\n__RELEASE_NOTES_COMPLETE__", dryRun = false, fail = false, prs = {}, model } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "release-notes-test-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const edited = join(dir, "edited");
   const argsFile = join(dir, "args");
   const envFile = join(dir, "env");
+  const promptFile = join(dir, "prompt");
   const gh = `#!/usr/bin/env node
 const fs = require("node:fs");
 const args = process.argv.slice(2);
@@ -34,6 +35,7 @@ if (args[0] === "release" && args[1] === "view") {
 const fs = require("node:fs");
 fs.writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(process.argv.slice(2)));
 fs.writeFileSync(${JSON.stringify(envFile)}, JSON.stringify({token: process.env.GITHUB_TOKEN, ghToken: process.env.GH_TOKEN}));
+fs.writeFileSync(${JSON.stringify(promptFile)}, fs.readFileSync(0, "utf8"));
 ${fail ? 'console.error("authentication rejected test-token"); process.exit(1);' : `process.stdout.write(${JSON.stringify(output)});`}
 `;
   writeFileSync(join(dir, "gh"), gh, { mode: 0o755 });
@@ -55,6 +57,7 @@ ${fail ? 'console.error("authentication rejected test-token"); process.exit(1);'
   return {
     result,
     args: () => JSON.parse(readFileSync(argsFile, "utf8")),
+    prompt: () => readFileSync(promptFile, "utf8"),
     copilotEnv: () => JSON.parse(readFileSync(envFile, "utf8")),
     edited: () => readFileSync(edited, "utf8"),
     editExists: () => {
@@ -73,6 +76,7 @@ test("rewrites notes using Copilot and preserves the original", (t) => {
   const run = runPolisher(t);
   assert.equal(run.result.status, 0, run.result.stderr);
   assert.match(run.edited(), /### Improvements\n- Better results/);
+  assert.doesNotMatch(run.edited(), /__RELEASE_NOTES_COMPLETE__/);
   assert.match(run.edited(), /<summary>Original generated notes<\/summary>\n\nA useful change/);
   assert.ok(run.args().includes("--available-tools="));
   assert.ok(run.args().includes("--disable-builtin-mcps"));
@@ -109,11 +113,65 @@ test("an empty Copilot response leaves the release unchanged", (t) => {
   assert.equal(run.editExists(), false);
 });
 
+test("an incomplete Copilot response leaves the release unchanged", (t) => {
+  const run = runPolisher(t, { output: "### Improvements\n- An incomplete sentence" });
+  assert.notEqual(run.result.status, 0);
+  assert.match(run.result.stderr, /completion marker/i);
+  assert.equal(run.editExists(), false);
+});
+
+test("a completion marker without release notes leaves the release unchanged", (t) => {
+  const run = runPolisher(t, { output: "__RELEASE_NOTES_COMPLETE__" });
+  assert.notEqual(run.result.status, 0);
+  assert.equal(run.editExists(), false);
+});
+
+test("a completion marker followed by extra text leaves the release unchanged", (t) => {
+  const run = runPolisher(t, { output: "Notes\n__RELEASE_NOTES_COMPLETE__\nExtra" });
+  assert.notEqual(run.result.status, 0);
+  assert.equal(run.editExists(), false);
+});
+
 test("an oversized prompt fails explicitly without editing the release", (t) => {
-  const run = runPolisher(t, { original: "a".repeat(120_000) });
+  const run = runPolisher(t, { original: "a".repeat(1_000_000) });
   assert.notEqual(run.result.status, 0);
   assert.match(run.result.stderr, /prompt.*too large/i);
   assert.equal(run.editExists(), false);
+});
+
+test("sends full PR descriptions exceeding the argument limit on stdin", (t) => {
+  const prs = {};
+  const links = [];
+  for (let number = 1; number <= 30; number++) {
+    links.push(`https://github.com/FalkorDB/example/pull/${number}`);
+    prs[number] = { number, title: `Change ${number}`, author: { login: "author" }, labels: [], body: "x".repeat(3990) + `end-${number}` };
+  }
+  const run = runPolisher(t, { original: links.join("\n"), prs });
+  assert.equal(run.result.status, 0, run.result.stderr);
+  assert.ok(Buffer.byteLength(run.prompt(), "utf8") > 100_000);
+  assert.match(run.prompt(), /end-1\n<\/description>/);
+  assert.match(run.prompt(), /end-30\n<\/description>/);
+});
+
+test("reports when a PR description exceeds the configured limit", (t) => {
+  const prs = { 1: { number: 1, title: "Change", author: { login: "author" }, labels: [], body: "x".repeat(4001) } };
+  const run = runPolisher(t, { original: "https://github.com/FalkorDB/example/pull/1", prs });
+  assert.equal(run.result.status, 0, run.result.stderr);
+  assert.match(run.result.stderr, /truncated.*1.*4000/i);
+});
+
+test("processes 400 PRs within the total description limit", (t) => {
+  const prs = {};
+  const links = [];
+  for (let number = 1; number <= 400; number++) {
+    links.push(`https://github.com/FalkorDB/example/pull/${number}`);
+    prs[number] = { number, title: `Change ${number}`, author: { login: "author" }, labels: [], body: "x".repeat(600) };
+  }
+  const run = runPolisher(t, { original: links.join("\n"), prs });
+  assert.equal(run.result.status, 0, run.result.stderr);
+  assert.match(run.prompt(), /<pr number="400"/);
+  assert.match(run.result.stderr, /truncated 400.*500/i);
+  assert.match(run.edited(), /pull\/400/);
 });
 
 test("large PR descriptions are shared within the prompt limit", (t) => {
@@ -125,8 +183,8 @@ test("large PR descriptions are shared within the prompt limit", (t) => {
   }
   const run = runPolisher(t, { original: links.join("\n"), prs });
   assert.equal(run.result.status, 0, run.result.stderr);
-  const prompt = run.args()[run.args().indexOf("-p") + 1];
-  assert.ok(Buffer.byteLength(prompt, "utf8") <= 100_000);
+  const prompt = run.prompt();
+  assert.ok(Buffer.byteLength(prompt, "utf8") <= 1_000_000);
   assert.match(prompt, /<pr number="1"/);
   assert.match(prompt, /<pr number="30"/);
   assert.match(run.edited(), /pull\/30/);
@@ -138,7 +196,7 @@ test("reruns retain the original rather than rewriting the polished text", (t) =
   assert.equal(run.result.status, 0, run.result.stderr);
   assert.match(run.edited(), /Original content/);
   assert.doesNotMatch(run.edited(), /Old rewrite/);
-  const prompt = run.args()[run.args().indexOf("-p") + 1];
+  const prompt = run.prompt();
   assert.match(prompt, /Original content/);
   assert.doesNotMatch(prompt, /Old rewrite/);
 });
