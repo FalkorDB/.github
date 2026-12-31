@@ -139,7 +139,7 @@ if (Buffer.byteLength(prompt, "utf8") > 1_000_000) {
   process.exit(1);
 }
 
-const args = ["-s", "--available-tools=", "--no-custom-instructions",
+const args = ["--output-format", "json", "--available-tools=", "--no-custom-instructions",
   "--disable-builtin-mcps", "--no-ask-user", "--no-auto-update"];
 if (process.env.COPILOT_MODEL) args.push("--model", process.env.COPILOT_MODEL);
 const env = Object.fromEntries(
@@ -157,16 +157,32 @@ try {
   process.exit(1);
 }
 
-// The summary line marks where the original notes start on a rerun, so the
-// model's output must not contain it.
-// Nor a Download section, should the model reproduce one: a whole section
-// first, then any stray marker.
-const lines = normalize(response).trim().split("\n");
+let events;
+try {
+  events = response.split(/\r?\n/).filter((line) => line.trim()).map((line) => JSON.parse(line));
+} catch (error) {
+  if (!(error instanceof SyntaxError)) throw error;
+  console.error("Copilot returned invalid JSON events; leaving the release notes unchanged.");
+  process.exit(1);
+}
+const messages = events.filter((event) => event?.type === "assistant.message");
+if (messages.length !== 1 || typeof messages[0]?.data?.content !== "string") {
+  console.error(`Expected exactly one assistant.message with text, received ${messages.length}; leaving the release notes unchanged.`);
+  process.exit(1);
+}
+const lines = normalize(messages[0].data.content).trim().split("\n");
 if (lines.pop() !== COMPLETION_MARKER) {
   console.error("Model response is missing its completion marker; leaving the release notes unchanged.");
   process.exit(1);
 }
-const polished = stripDownloads(lines.join("\n").replaceAll(SUMMARY, "")).replaceAll(START, "").replaceAll(END, "").trim();
+const content = lines.join("\n");
+if (content.includes(COMPLETION_MARKER)) {
+  console.error("Model response contains an extra completion marker; leaving the release notes unchanged.");
+  process.exit(1);
+}
+// The summary line marks where the original notes start on a rerun, so the
+// model's output must not contain it. Download sections are removed as well.
+const polished = stripDownloads(content.replaceAll(SUMMARY, "")).replaceAll(START, "").replaceAll(END, "").trim();
 if (!polished) {
   console.error("Model returned no text; leaving the release notes unchanged.");
   process.exit(1);
